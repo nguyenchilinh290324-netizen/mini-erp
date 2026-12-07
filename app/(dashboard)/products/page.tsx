@@ -1,6 +1,7 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
+import Link from 'next/link';
 import * as XLSX from 'xlsx';
 
 interface Product {
@@ -15,6 +16,7 @@ interface Product {
   sell_price: number;
   stock_quantity: number;
   image_url: string;
+  images: string[];
 }
 
 const initialForm: Product = {
@@ -27,15 +29,19 @@ const initialForm: Product = {
   cost_price: 0,
   sell_price: 0,
   stock_quantity: 0,
-  image_url: ''
+  image_url: '',
+  images: [],
 };
 
 export default function ProductsPage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [search, setSearch] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState('ALL');
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [formData, setFormData] = useState<Product>(initialForm);
+  const [manualImageUrl, setManualImageUrl] = useState('');
+  const [newlyUploadedUrls, setNewlyUploadedUrls] = useState<string[]>([]);
   const [uploadingImage, setUploadingImage] = useState(false);
   const [importingExcel, setImportingExcel] = useState(false);
 
@@ -44,7 +50,19 @@ export default function ProductsPage() {
     try {
       const res = await fetch('/api/products');
       const data = await res.json();
-      if (Array.isArray(data)) setProducts(data);
+      if (Array.isArray(data)) {
+        setProducts(
+          data.map((p: any) => ({
+            ...p,
+            images:
+              Array.isArray(p.images) && p.images.length > 0
+                ? p.images
+                : p.image_url
+                ? [p.image_url]
+                : [],
+          }))
+        );
+      }
     } catch (err) {
       console.error('Lỗi tải sản phẩm:', err);
     } finally {
@@ -56,38 +74,161 @@ export default function ProductsPage() {
     fetchProducts();
   }, []);
 
-  // Xử lý Upload ảnh trực tiếp lên Cloudflare R2
+  const categories = useMemo(() => {
+    const set = new Set<string>();
+    products.forEach((p) => {
+      if (p.category && p.category.trim() !== '') {
+        set.add(p.category.trim());
+      }
+    });
+    return Array.from(set).sort();
+  }, [products]);
+
+  // Mở modal Sửa và nạp đầy đủ mảng link ảnh R2 hiện có
+  const handleOpenEdit = (p: Product) => {
+    const existingImages =
+      Array.isArray(p.images) && p.images.length > 0
+        ? p.images
+        : p.image_url
+        ? [p.image_url]
+        : [];
+    setFormData({
+      ...p,
+      images: existingImages.slice(0, 8),
+      image_url: existingImages[0] || p.image_url || '',
+    });
+    setManualImageUrl('');
+    setNewlyUploadedUrls([]);
+    setIsModalOpen(true);
+  };
+
+  // Đóng Modal an toàn: tự dọn các ảnh mới upload tạm lên R2 nếu bấm Huỷ
+  const handleCloseModal = async () => {
+    if (newlyUploadedUrls.length > 0) {
+      await Promise.all(
+        newlyUploadedUrls.map((url) =>
+          fetch(`/api/upload?url=${encodeURIComponent(url)}`, { method: 'DELETE' }).catch(() => {})
+        )
+      );
+    }
+    setNewlyUploadedUrls([]);
+    setIsModalOpen(false);
+  };
+
+  // Upload 1 hoặc nhiều ảnh lên Cloudflare R2 (tối đa 8 ảnh)
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+
+    const remainingSlots = 8 - formData.images.length;
+    if (remainingSlots <= 0) {
+      alert('Đã đạt tối đa 8 ảnh cho sản phẩm này!');
+      return;
+    }
+
+    const filesToUpload = files.slice(0, remainingSlots);
     setUploadingImage(true);
+
     try {
-      const form = new FormData();
-      form.append('file', file);
-      const res = await fetch('/api/upload', { method: 'POST', body: form });
-      const data = await res.json();
-      if (res.ok && data.url) {
-        setFormData(prev => ({ ...prev, image_url: data.url }));
-      } else {
-        alert(data.error || 'Lỗi tải ảnh lên R2');
+      const uploadedUrls: string[] = [];
+      for (const file of filesToUpload) {
+        const form = new FormData();
+        form.append('file', file);
+        const res = await fetch('/api/upload', { method: 'POST', body: form });
+        const data = await res.json();
+        if (res.ok && data.url) {
+          uploadedUrls.push(data.url);
+        } else {
+          alert(data.message || data.error || `Lỗi tải ảnh ${file.name} lên R2`);
+        }
+      }
+
+      if (uploadedUrls.length > 0) {
+        setNewlyUploadedUrls((prev) => [...prev, ...uploadedUrls]);
+        setFormData((prev) => {
+          const nextImages = [...prev.images, ...uploadedUrls].slice(0, 8);
+          return {
+            ...prev,
+            images: nextImages,
+            image_url: nextImages[0] || '',
+          };
+        });
       }
     } catch (err) {
       alert('Không thể kết nối API upload R2');
     } finally {
       setUploadingImage(false);
+      e.target.value = '';
     }
   };
 
-  // Lưu sản phẩm (Thêm mới hoặc Sửa)
+  // Thêm link ảnh R2 thủ công
+  const handleAddManualUrl = () => {
+    const url = manualImageUrl.trim();
+    if (!url) return;
+    if (formData.images.length >= 8) {
+      alert('Đã đạt tối đa 8 ảnh!');
+      return;
+    }
+    setFormData((prev) => {
+      const nextImages = Array.from(new Set([...prev.images, url])).slice(0, 8);
+      return {
+        ...prev,
+        images: nextImages,
+        image_url: nextImages[0] || '',
+      };
+    });
+    setManualImageUrl('');
+  };
+
+  // Xoá 1 ảnh khỏi danh sách (nếu là ảnh vừa upload tạm trong phiên này thì xoá ngay trên R2)
+  const handleRemoveImage = async (index: number) => {
+    const targetUrl = formData.images[index];
+    if (targetUrl && newlyUploadedUrls.includes(targetUrl)) {
+      await fetch(`/api/upload?url=${encodeURIComponent(targetUrl)}`, { method: 'DELETE' }).catch(() => {});
+      setNewlyUploadedUrls((prev) => prev.filter((u) => u !== targetUrl));
+    }
+
+    setFormData((prev) => {
+      const nextImages = prev.images.filter((_, i) => i !== index);
+      return {
+        ...prev,
+        images: nextImages,
+        image_url: nextImages[0] || '',
+      };
+    });
+  };
+
+  // Đưa 1 ảnh lên vị trí số 1 (Ảnh đại diện chính)
+  const handleSetMainImage = (index: number) => {
+    if (index === 0) return;
+    setFormData((prev) => {
+      const selected = prev.images[index];
+      const nextImages = [selected, ...prev.images.filter((_, i) => i !== index)];
+      return {
+        ...prev,
+        images: nextImages,
+        image_url: nextImages[0] || '',
+      };
+    });
+  };
+
+  // Lưu sản phẩm
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      const payload = {
+        ...formData,
+        image_url: formData.images[0] || '',
+        images: formData.images.slice(0, 8),
+      };
       const res = await fetch('/api/products', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(formData),
+        body: JSON.stringify(payload),
       });
       if (res.ok) {
+        setNewlyUploadedUrls([]);
         setIsModalOpen(false);
         setFormData(initialForm);
         fetchProducts();
@@ -100,14 +241,12 @@ export default function ProductsPage() {
     }
   };
 
-  // Xoá sản phẩm
   const handleDelete = async (id?: number) => {
     if (!id || !confirm('Bạn có chắc chắn muốn xoá sản phẩm này?')) return;
     await fetch(`/api/products?id=${id}`, { method: 'DELETE' });
     fetchProducts();
   };
 
-  // Đọc file Excel mẫu và đẩy hàng loạt lên Neon DB
   const handleExcelImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -131,7 +270,7 @@ export default function ProductsPage() {
           cost_price: Number(String(row['Giá Vốn (成本价)'] || row['CostPrice'] || row['Giá Vốn'] || 0).replace(/,/g, '')),
           sell_price: Number(String(row['Giá Bán (销售价)'] || row['SellPrice'] || row['Giá Bán'] || 0).replace(/,/g, '')),
           stock_quantity: Number(String(row['Tồn Kho (库存)'] || row['Stock'] || row['Tồn Kho'] || 0).replace(/,/g, '')),
-          image_url: row['Link Ảnh R2 (图片链接 - Tuỳ chọn)'] || row['ImageURL'] || ''
+          image_url: row['Link Ảnh R2 (图片链接 - Tuỳ chọn)'] || row['ImageURL'] || '',
         }))
         .filter((item) => item.sku && item.name);
 
@@ -144,7 +283,7 @@ export default function ProductsPage() {
       const res = await fetch('/api/products', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items: mappedItems })
+        body: JSON.stringify({ items: mappedItems }),
       });
 
       if (res.ok) {
@@ -162,7 +301,6 @@ export default function ProductsPage() {
     }
   };
 
-  // Xuất danh sách hiện tại ra file Excel
   const handleExportExcel = () => {
     const exportRows = products.map((p) => ({
       'Mã SKU (SKU)': p.sku,
@@ -174,7 +312,7 @@ export default function ProductsPage() {
       'Giá Vốn (成本价)': Number(p.cost_price || 0),
       'Giá Bán (销售价)': Number(p.sell_price || 0),
       'Tồn Kho (库存)': Number(p.stock_quantity || 0),
-      'Link Ảnh R2 (图片链接 - Tuỳ chọn)': p.image_url || ''
+      'Link Ảnh R2 (图片链接 - Tuỳ chọn)': (p.images && p.images.length > 0 ? p.images.join(', ') : p.image_url) || '',
     }));
     const ws = XLSX.utils.json_to_sheet(exportRows);
     const wb = XLSX.utils.book_new();
@@ -182,29 +320,42 @@ export default function ProductsPage() {
     XLSX.writeFile(wb, 'KMD_ERP_Danh_Muc_San_Pham.xlsx');
   };
 
-  const filteredProducts = products.filter(
-    (p) =>
+  const filteredProducts = products.filter((p) => {
+    const matchesSearch =
       p.sku?.toLowerCase().includes(search.toLowerCase()) ||
       p.name?.toLowerCase().includes(search.toLowerCase()) ||
       p.name_zh?.toLowerCase().includes(search.toLowerCase()) ||
-      p.specification?.toLowerCase().includes(search.toLowerCase())
-  );
+      p.specification?.toLowerCase().includes(search.toLowerCase()) ||
+      p.category?.toLowerCase().includes(search.toLowerCase());
+
+    const matchesCategory =
+      selectedCategory === 'ALL' ||
+      (selectedCategory === 'UNCATEGORIZED' && (!p.category || p.category.trim() === '')) ||
+      p.category?.trim() === selectedCategory;
+
+    return matchesSearch && matchesCategory;
+  });
 
   return (
-    <div style={{ maxWidth: '1360px', margin: '0 auto', padding: '24px', fontFamily: 'Segoe UI, Arial, sans-serif' }}>
+    <div style={{ maxWidth: '1440px', margin: '0 auto', padding: '24px', fontFamily: 'Segoe UI, Arial, sans-serif' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
         <h1 style={{ fontSize: '24px', fontWeight: 700, color: '#111827', margin: 0 }}>
           Quản lý Danh mục Hàng hoá
         </h1>
+        <span style={{ fontSize: '13px', color: '#64748b' }}>
+          Hiển thị <strong>{filteredProducts.length}</strong> / {products.length} mã hàng
+        </span>
       </div>
 
       <div style={{ backgroundColor: '#ffffff', borderRadius: '10px', padding: '20px', boxShadow: '0 1px 4px rgba(0,0,0,0.08)' }}>
-        {/* THANH CÔNG CỤ THÊM MỚI & NHẬP/XUẤT EXCEL */}
+        {/* THANH CÔNG CỤ */}
         <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '12px', marginBottom: '20px' }}>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
             <button
               onClick={() => {
                 setFormData(initialForm);
+                setManualImageUrl('');
+                setNewlyUploadedUrls([]);
                 setIsModalOpen(true);
               }}
               style={{ backgroundColor: '#10b981', color: '#ffffff', border: 'none', padding: '10px 16px', borderRadius: '6px', fontWeight: 600, cursor: 'pointer', fontSize: '14px' }}
@@ -227,13 +378,29 @@ export default function ProductsPage() {
             </button>
           </div>
 
-          <input
-            type="text"
-            placeholder="Tìm theo SKU, Tên Việt, Tên Trung, Quy cách..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            style={{ width: '320px', padding: '9px 14px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px', outline: 'none' }}
-          />
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', alignItems: 'center' }}>
+            <select
+              value={selectedCategory}
+              onChange={(e) => setSelectedCategory(e.target.value)}
+              style={{ padding: '9px 12px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px', backgroundColor: '#ffffff', color: '#1e293b', minWidth: '190px', cursor: 'pointer' }}
+            >
+              <option value="ALL">📂 Tất cả danh mục ({products.length})</option>
+              {categories.map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
+              <option value="UNCATEGORIZED">Chưa phân loại</option>
+            </select>
+
+            <input
+              type="text"
+              placeholder="Tìm SKU, Tên Việt, Tên Trung, Quy cách..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              style={{ width: '300px', padding: '9px 14px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px', outline: 'none' }}
+            />
+          </div>
         </div>
 
         {/* BẢNG DANH SÁCH SẢN PHẨM */}
@@ -243,6 +410,7 @@ export default function ProductsPage() {
               <tr style={{ backgroundColor: '#f8fafc', borderBottom: '2px solid #e2e8f0', textAlign: 'left' }}>
                 <th style={{ padding: '12px' }}>SKU</th>
                 <th style={{ padding: '12px' }}>Tên Hàng Hoá</th>
+                <th style={{ padding: '12px' }}>Danh Mục</th>
                 <th style={{ padding: '12px' }}>Tên Tiếng Trung</th>
                 <th style={{ padding: '12px' }}>Quy Cách</th>
                 <th style={{ padding: '12px' }}>ĐVT</th>
@@ -255,48 +423,105 @@ export default function ProductsPage() {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={9} style={{ padding: '24px', textAlign: 'center', color: '#64748b' }}>Đang tải dữ liệu...</td>
+                  <td colSpan={10} style={{ padding: '24px', textAlign: 'center', color: '#64748b' }}>Đang tải dữ liệu...</td>
                 </tr>
               ) : filteredProducts.length > 0 ? (
-                filteredProducts.map((p) => (
-                  <tr key={p.id || p.sku} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                    <td style={{ padding: '12px', fontWeight: 700, color: '#0f172a' }}>{p.sku}</td>
-                    <td style={{ padding: '12px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        {p.image_url ? (
-                          <img src={p.image_url} alt={p.name} style={{ width: '38px', height: '38px', objectFit: 'cover', borderRadius: '4px', border: '1px solid #e2e8f0' }} />
-                        ) : null}
-                        <span style={{ fontWeight: 500, color: '#1e293b' }}>{p.name}</span>
-                      </div>
-                    </td>
-                    <td style={{ padding: '12px', color: '#0d56a6', fontWeight: 500 }}>{p.name_zh || '-'}</td>
-                    <td style={{ padding: '12px', color: '#475569' }}>{p.specification || '-'}</td>
-                    <td style={{ padding: '12px', color: '#64748b' }}>{p.unit || 'Cái'}</td>
-                    <td style={{ padding: '12px', textAlign: 'right', color: '#475569' }}>{Number(p.cost_price).toLocaleString('vi-VN')}</td>
-                    <td style={{ padding: '12px', textAlign: 'right', fontWeight: 700, color: '#15803d' }}>{Number(p.sell_price).toLocaleString('vi-VN')}</td>
-                    <td style={{ padding: '12px', textAlign: 'center', fontWeight: 600 }}>{p.stock_quantity}</td>
-                    <td style={{ padding: '12px', textAlign: 'center' }}>
-                      <button
-                        onClick={() => {
-                          setFormData(p);
-                          setIsModalOpen(true);
-                        }}
-                        style={{ background: 'none', border: 'none', color: '#2563eb', fontWeight: 600, cursor: 'pointer', marginRight: '10px' }}
-                      >
-                        Sửa
-                      </button>
-                      <button
-                        onClick={() => handleDelete(p.id)}
-                        style={{ background: 'none', border: 'none', color: '#dc2626', fontWeight: 600, cursor: 'pointer' }}
-                      >
-                        Xoá
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                filteredProducts.map((p) => {
+                  const thumbUrl = p.images?.[0] || p.image_url;
+                  const imgCount = p.images?.length || (p.image_url ? 1 : 0);
+                  return (
+                    <tr key={p.id || p.sku} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                      <td style={{ padding: '12px', fontWeight: 700, color: '#0f172a' }}>{p.sku}</td>
+
+                      <td style={{ padding: '12px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                          {thumbUrl ? (
+                            <Link href={p.id ? `/products/${p.id}/detail` : '#'} style={{ position: 'relative', display: 'inline-block', flexShrink: 0 }}>
+                              <img
+                                src={thumbUrl}
+                                alt={p.name}
+                                style={{ width: '42px', height: '42px', objectFit: 'contain', backgroundColor: '#ffffff', borderRadius: '4px', border: '1px solid #e2e8f0' }}
+                              />
+                              {imgCount > 1 && (
+                                <span style={{ position: 'absolute', bottom: '-4px', right: '-4px', backgroundColor: '#0d56a6', color: '#fff', fontSize: '10px', fontWeight: 700, padding: '1px 4px', borderRadius: '4px' }}>
+                                  +{imgCount - 1}
+                                </span>
+                              )}
+                            </Link>
+                          ) : null}
+                          {p.id ? (
+                            <Link
+                              href={`/products/${p.id}/detail`}
+                              style={{ fontWeight: 600, color: '#0d56a6', textDecoration: 'none' }}
+                              title="Xem chi tiết sản phẩm"
+                            >
+                              {p.name}
+                            </Link>
+                          ) : (
+                            <span style={{ fontWeight: 500, color: '#1e293b' }}>{p.name}</span>
+                          )}
+                        </div>
+                      </td>
+
+                      <td style={{ padding: '12px' }}>
+                        {p.category ? (
+                          <span
+                            onClick={() => setSelectedCategory(p.category.trim())}
+                            title="Lọc theo danh mục này"
+                            style={{
+                              display: 'inline-block',
+                              padding: '3px 10px',
+                              borderRadius: '999px',
+                              fontSize: '12px',
+                              fontWeight: 600,
+                              backgroundColor: '#eff6ff',
+                              color: '#1d4ed8',
+                              border: '1px solid #dbeafe',
+                              cursor: 'pointer',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {p.category}
+                          </span>
+                        ) : (
+                          <span style={{ fontSize: '12px', color: '#94a3b8' }}>Chưa phân loại</span>
+                        )}
+                      </td>
+
+                      <td style={{ padding: '12px', color: '#0d56a6', fontWeight: 500 }}>{p.name_zh || '-'}</td>
+                      <td style={{ padding: '12px', color: '#475569' }}>{p.specification || '-'}</td>
+                      <td style={{ padding: '12px', color: '#64748b' }}>{p.unit || 'Cái'}</td>
+                      <td style={{ padding: '12px', textAlign: 'right', color: '#475569' }}>{Number(p.cost_price).toLocaleString('vi-VN')}</td>
+                      <td style={{ padding: '12px', textAlign: 'right', fontWeight: 700, color: '#15803d' }}>{Number(p.sell_price).toLocaleString('vi-VN')}</td>
+                      <td style={{ padding: '12px', textAlign: 'center', fontWeight: 600 }}>{p.stock_quantity}</td>
+                      <td style={{ padding: '12px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                        {p.id && (
+                          <Link
+                            href={`/products/${p.id}/detail`}
+                            style={{ color: '#059669', fontWeight: 600, textDecoration: 'none', marginRight: '10px' }}
+                          >
+                            Chi tiết
+                          </Link>
+                        )}
+                        <button
+                          onClick={() => handleOpenEdit(p)}
+                          style={{ background: 'none', border: 'none', color: '#2563eb', fontWeight: 600, cursor: 'pointer', marginRight: '10px' }}
+                        >
+                          Sửa
+                        </button>
+                        <button
+                          onClick={() => handleDelete(p.id)}
+                          style={{ background: 'none', border: 'none', color: '#dc2626', fontWeight: 600, cursor: 'pointer' }}
+                        >
+                          Xoá
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               ) : (
                 <tr>
-                  <td colSpan={9} style={{ padding: '24px', textAlign: 'center', color: '#94a3b8' }}>Không tìm thấy sản phẩm nào.</td>
+                  <td colSpan={10} style={{ padding: '24px', textAlign: 'center', color: '#94a3b8' }}>Không tìm thấy sản phẩm nào.</td>
                 </tr>
               )}
             </tbody>
@@ -304,10 +529,10 @@ export default function ProductsPage() {
         </div>
       </div>
 
-      {/* MODAL THÊM / SỬA SẢN PHẨM & UPLOAD ẢNH R2 */}
+      {/* MODAL THÊM / SỬA SẢN PHẨM & QUẢN LÝ LINK ẢNH R2 (TỐI ĐA 8 ẢNH) */}
       {isModalOpen && (
         <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '16px' }}>
-          <div style={{ backgroundColor: '#ffffff', width: '100%', maxWidth: '620px', borderRadius: '10px', padding: '24px', boxShadow: '0 10px 25px rgba(0,0,0,0.2)', maxHeight: '90vh', overflowY: 'auto' }}>
+          <div style={{ backgroundColor: '#ffffff', width: '100%', maxWidth: '720px', borderRadius: '10px', padding: '24px', boxShadow: '0 10px 25px rgba(0,0,0,0.2)', maxHeight: '92vh', overflowY: 'auto' }}>
             <h2 style={{ marginTop: 0, marginBottom: '20px', fontSize: '18px', fontWeight: 700 }}>
               {formData.id ? 'Chỉnh sửa Sản phẩm' : 'Thêm Sản phẩm Mới'}
             </h2>
@@ -355,22 +580,132 @@ export default function ProductsPage() {
 
               <div>
                 <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Danh Mục</label>
-                <input value={formData.category} onChange={(e) => setFormData({ ...formData, category: e.target.value })} style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }} />
+                <input
+                  list="category-suggestions"
+                  value={formData.category}
+                  onChange={(e) => setFormData({ ...formData, category: e.target.value })}
+                  placeholder="Chọn hoặc nhập danh mục mới..."
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
+                />
+                <datalist id="category-suggestions">
+                  {categories.map((cat) => (
+                    <option key={cat} value={cat} />
+                  ))}
+                </datalist>
               </div>
 
-              <div style={{ gridColumn: 'span 2' }}>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Hình ảnh sản phẩm (Tải lên Cloudflare R2)</label>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                  <input type="file" accept="image/*" onChange={handleImageUpload} />
-                  {uploadingImage && <span style={{ fontSize: '13px', color: '#0d56a6' }}>Đang tải ảnh lên R2...</span>}
-                  {formData.image_url && (
-                    <img src={formData.image_url} alt="Preview" style={{ width: '48px', height: '48px', objectFit: 'cover', borderRadius: '6px', border: '1px solid #cbd5e1' }} />
+              {/* KHU VỰC QUẢN LÝ ẢNH & LINK R2 (TỐI ĐA 8 ẢNH) */}
+              <div style={{ gridColumn: 'span 2', backgroundColor: '#f8fafc', padding: '14px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                  <label style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a' }}>
+                    Hình ảnh sản phẩm trên Cloudflare R2 ({formData.images.length}/8 ảnh)
+                  </label>
+                  {formData.images.length < 8 && (
+                    <label style={{ backgroundColor: '#0d56a6', color: '#fff', padding: '5px 12px', borderRadius: '6px', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}>
+                      {uploadingImage ? '⏳ Đang tải lên R2...' : '+ Tải ảnh lên R2'}
+                      <input type="file" accept="image/*" multiple onChange={handleImageUpload} style={{ display: 'none' }} disabled={uploadingImage} />
+                    </label>
                   )}
                 </div>
+
+                {/* Ô dán thêm link ảnh R2 thủ công */}
+                {formData.images.length < 8 && (
+                  <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
+                    <input
+                      type="text"
+                      placeholder="Hoặc dán trực tiếp link ảnh R2 (https://erp-cdn.sayda.vn/...)"
+                      value={manualImageUrl}
+                      onChange={(e) => setManualImageUrl(e.target.value)}
+                      style={{ flex: 1, padding: '7px 10px', fontSize: '12px', border: '1px solid #cbd5e1', borderRadius: '6px', backgroundColor: '#fff' }}
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddManualUrl}
+                      style={{ padding: '7px 12px', fontSize: '12px', fontWeight: 600, backgroundColor: '#e2e8f0', color: '#1e293b', border: 'none', borderRadius: '6px', cursor: 'pointer' }}
+                    >
+                      Thêm link
+                    </button>
+                  </div>
+                )}
+
+                {/* Danh sách từng ảnh + Link R2 rõ ràng */}
+                {formData.images.length === 0 ? (
+                  <div style={{ fontSize: '12px', color: '#94a3b8', textAlign: 'center', padding: '12px 0' }}>
+                    Chưa có ảnh nào. Hãy tải ảnh lên R2 hoặc dán link ảnh (tối đa 8 ảnh).
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {formData.images.map((url, idx) => (
+                      <div
+                        key={idx}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '10px',
+                          backgroundColor: '#ffffff',
+                          padding: '8px',
+                          borderRadius: '6px',
+                          border: idx === 0 ? '1.5px solid #0d56a6' : '1px solid #e2e8f0',
+                        }}
+                      >
+                        <img
+                          src={url}
+                          alt={`Ảnh ${idx + 1}`}
+                          style={{ width: '44px', height: '44px', objectFit: 'contain', backgroundColor: '#ffffff', borderRadius: '4px', border: '1px solid #e2e8f0', flexShrink: 0 }}
+                        />
+
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '3px' }}>
+                            <span style={{ fontSize: '11px', fontWeight: 700, color: idx === 0 ? '#0d56a6' : '#64748b' }}>
+                              {idx === 0 ? '★ Ảnh đại diện chính' : `Ảnh phụ #${idx + 1}`}
+                            </span>
+                            {idx > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => handleSetMainImage(idx)}
+                                style={{ fontSize: '11px', color: '#2563eb', background: 'none', border: 'none', cursor: 'pointer', padding: 0, textDecoration: 'underline' }}
+                              >
+                                Đặt làm ảnh chính
+                              </button>
+                            )}
+                          </div>
+                          <input
+                            type="text"
+                            readOnly
+                            value={url}
+                            onClick={(e) => (e.target as HTMLInputElement).select()}
+                            style={{ width: '100%', fontSize: '12px', color: '#334155', backgroundColor: '#f1f5f9', border: '1px solid #e2e8f0', borderRadius: '4px', padding: '4px 8px', fontFamily: 'monospace' }}
+                          />
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(url);
+                            alert('Đã copy link ảnh R2!');
+                          }}
+                          style={{ padding: '5px 8px', fontSize: '11px', fontWeight: 600, backgroundColor: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', borderRadius: '4px', cursor: 'pointer', flexShrink: 0 }}
+                          title="Copy link R2"
+                        >
+                          Copy
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveImage(idx)}
+                          style={{ padding: '5px 8px', fontSize: '11px', fontWeight: 600, backgroundColor: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '4px', cursor: 'pointer', flexShrink: 0 }}
+                          title="Xoá ảnh này"
+                        >
+                          Xoá
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div style={{ gridColumn: 'span 2', display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '12px' }}>
-                <button type="button" onClick={() => setIsModalOpen(false)} style={{ padding: '9px 16px', borderRadius: '6px', border: '1px solid #cbd5e1', backgroundColor: '#ffffff', cursor: 'pointer' }}>
+                <button type="button" onClick={handleCloseModal} style={{ padding: '9px 16px', borderRadius: '6px', border: '1px solid #cbd5e1', backgroundColor: '#ffffff', cursor: 'pointer' }}>
                   Huỷ
                 </button>
                 <button type="submit" style={{ padding: '9px 20px', borderRadius: '6px', border: 'none', backgroundColor: '#0d56a6', color: '#ffffff', fontWeight: 600, cursor: 'pointer' }}>

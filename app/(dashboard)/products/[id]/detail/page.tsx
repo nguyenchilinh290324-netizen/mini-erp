@@ -1,109 +1,1002 @@
-import { pool } from '@/lib/db';
+'use client';
+
+import React, { useEffect, useState, useCallback } from 'react';
+import { useParams } from 'next/navigation';
 import Link from 'next/link';
 
-export const dynamic = 'force-dynamic';
+interface ProductDetail {
+  id: number;
+  sku: string;
+  name: string;
+  name_zh: string;
+  specification: string;
+  category: string;
+  unit: string;
+  cost_price: number;
+  sell_price: number;
+  stock_quantity: number;
+  image_url: string;
+  images: string[];
+}
 
-export default async function ProductDetailPage({ params }: { params: { id: string } }) {
-  let product = null;
-  const client = await pool.connect();
+export default function ProductDetailPage() {
+  const params = useParams();
+  const id = params?.id as string;
 
-  try {
-    // Truy vấn chỉ lấy từ bảng products, không JOIN để tránh lỗi sập trang
-    const res = await client.query(`SELECT * FROM products WHERE id = $1`, [params.id]);
-    
-    if (res.rows.length > 0) {
-      product = res.rows[0];
+  const [product, setProduct] = useState<ProductDetail | null>(null);
+  const [transactions, setTransactions] = useState<any[]>([]);
+  const [selectedImageIndex, setSelectedImageIndex] = useState(0);
+  const [isLightboxOpen, setIsLightboxOpen] = useState(false);
+  const [isZoomed, setIsZoomed] = useState(false);
+  const [loading, setLoading] = useState(true);
+
+  // State cho chế độ Chỉnh sửa nhanh & Quản lý 8 ảnh R2
+  const [isEditing, setIsEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const [manualImageUrl, setManualImageUrl] = useState('');
+  const [newlyUploadedUrls, setNewlyUploadedUrls] = useState<string[]>([]);
+  const [formData, setFormData] = useState<ProductDetail | null>(null);
+
+  const loadProductDetail = useCallback(async () => {
+    if (!id) return;
+    setLoading(true);
+    try {
+      const res = await fetch(`/api/products?id=${id}`);
+      const data = await res.json();
+      if (data.product) {
+        const imgs: string[] =
+          Array.isArray(data.product.images) && data.product.images.length > 0
+            ? data.product.images.slice(0, 8)
+            : data.product.image_url
+            ? [data.product.image_url]
+            : [];
+
+        const normalized: ProductDetail = {
+          id: data.product.id,
+          sku: data.product.sku || '',
+          name: data.product.name || '',
+          name_zh: data.product.name_zh || '',
+          specification: data.product.specification || data.product.specifications || '',
+          category: data.product.category || '',
+          unit: data.product.unit || 'Cái',
+          cost_price: Number(data.product.cost_price || 0),
+          sell_price: Number(data.product.sell_price || 0),
+          stock_quantity: Number(data.product.stock_quantity || 0),
+          image_url: imgs[0] || data.product.image_url || '',
+          images: imgs,
+        };
+
+        setProduct(normalized);
+        setFormData(normalized);
+        setSelectedImageIndex(0);
+      }
+      setTransactions(data.transactions || []);
+    } catch (err) {
+      console.error('Lỗi tải chi tiết sản phẩm:', err);
+    } finally {
+      setLoading(false);
     }
-  } catch (error) {
-    console.error('Lỗi tải chi tiết SP:', error);
-  } finally {
-    client.release();
-  }
+  }, [id]);
 
-  if (!product) {
+  useEffect(() => {
+    loadProductDetail();
+  }, [loadProductDetail]);
+
+  const images: string[] = product?.images || [];
+
+  const handlePrevImage = useCallback(() => {
+    if (images.length <= 1) return;
+    setIsZoomed(false);
+    setSelectedImageIndex((prev) => (prev - 1 + images.length) % images.length);
+  }, [images.length]);
+
+  const handleNextImage = useCallback(() => {
+    if (images.length <= 1) return;
+    setIsZoomed(false);
+    setSelectedImageIndex((prev) => (prev + 1) % images.length);
+  }, [images.length]);
+
+  // Hỗ trợ phím ESC, mũi tên trái/phải khi mở Lightbox
+  useEffect(() => {
+    if (!isLightboxOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsLightboxOpen(false);
+        setIsZoomed(false);
+      } else if (e.key === 'ArrowLeft') {
+        handlePrevImage();
+      } else if (e.key === 'ArrowRight') {
+        handleNextImage();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isLightboxOpen, handlePrevImage, handleNextImage]);
+
+  // Bắt đầu chế độ Chỉnh sửa nhanh
+  const handleStartEdit = () => {
+    if (!product) return;
+    setFormData({
+      ...product,
+      images: [...product.images].slice(0, 8),
+    });
+    setManualImageUrl('');
+    setNewlyUploadedUrls([]);
+    setIsEditing(true);
+  };
+
+  // Huỷ chỉnh sửa & tự dọn các ảnh mới upload tạm lên R2 nếu chưa lưu
+  const handleCancelEdit = async () => {
+    if (newlyUploadedUrls.length > 0) {
+      await Promise.all(
+        newlyUploadedUrls.map((url) =>
+          fetch(`/api/upload?url=${encodeURIComponent(url)}`, { method: 'DELETE' }).catch(() => {})
+        )
+      );
+    }
+    setNewlyUploadedUrls([]);
+    setFormData(product);
+    setIsEditing(false);
+  };
+
+  // Upload nhiều ảnh lên Cloudflare R2 (tối đa 8 ảnh)
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!formData) return;
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+
+    const remainingSlots = 8 - formData.images.length;
+    if (remainingSlots <= 0) {
+      alert('Đã đạt tối đa 8 ảnh cho sản phẩm này!');
+      return;
+    }
+
+    const filesToUpload = files.slice(0, remainingSlots);
+    setUploadingImage(true);
+
+    try {
+      const uploadedUrls: string[] = [];
+      for (const file of filesToUpload) {
+        const form = new FormData();
+        form.append('file', file);
+        const res = await fetch('/api/upload', { method: 'POST', body: form });
+        const data = await res.json();
+        if (res.ok && data.url) {
+          uploadedUrls.push(data.url);
+        } else {
+          alert(data.message || data.error || `Lỗi tải ảnh ${file.name} lên R2`);
+        }
+      }
+
+      if (uploadedUrls.length > 0) {
+        setNewlyUploadedUrls((prev) => [...prev, ...uploadedUrls]);
+        setFormData((prev) => {
+          if (!prev) return prev;
+          const nextImages = [...prev.images, ...uploadedUrls].slice(0, 8);
+          return {
+            ...prev,
+            images: nextImages,
+            image_url: nextImages[0] || '',
+          };
+        });
+      }
+    } catch {
+      alert('Không thể kết nối API upload R2');
+    } finally {
+      setUploadingImage(false);
+      e.target.value = '';
+    }
+  };
+
+  // Thêm link ảnh R2 thủ công
+  const handleAddManualUrl = () => {
+    if (!formData) return;
+    const url = manualImageUrl.trim();
+    if (!url) return;
+    if (formData.images.length >= 8) {
+      alert('Đã đạt tối đa 8 ảnh!');
+      return;
+    }
+    setFormData((prev) => {
+      if (!prev) return prev;
+      const nextImages = Array.from(new Set([...prev.images, url])).slice(0, 8);
+      return {
+        ...prev,
+        images: nextImages,
+        image_url: nextImages[0] || '',
+      };
+    });
+    setManualImageUrl('');
+  };
+
+  // Xoá 1 ảnh khỏi danh sách (nếu là ảnh mới upload tạm thì xoá ngay trên R2; ảnh cũ sẽ tự xoá khi bấm Lưu)
+  const handleRemoveImage = async (index: number) => {
+    if (!formData) return;
+    const targetUrl = formData.images[index];
+    if (targetUrl && newlyUploadedUrls.includes(targetUrl)) {
+      await fetch(`/api/upload?url=${encodeURIComponent(targetUrl)}`, { method: 'DELETE' }).catch(() => {});
+      setNewlyUploadedUrls((prev) => prev.filter((u) => u !== targetUrl));
+    }
+
+    setFormData((prev) => {
+      if (!prev) return prev;
+      const nextImages = prev.images.filter((_, i) => i !== index);
+      return {
+        ...prev,
+        images: nextImages,
+        image_url: nextImages[0] || '',
+      };
+    });
+  };
+
+  // Đặt ảnh làm ảnh đại diện chính (vị trí 0)
+  const handleSetMainImage = (index: number) => {
+    if (!formData || index === 0) return;
+    setFormData((prev) => {
+      if (!prev) return prev;
+      const selected = prev.images[index];
+      const nextImages = [selected, ...prev.images.filter((_, i) => i !== index)];
+      return {
+        ...prev,
+        images: nextImages,
+        image_url: nextImages[0] || '',
+      };
+    });
+  };
+
+  // Lưu cập nhật sản phẩm & 8 ảnh lên Neon DB (backend tự dọn ảnh cũ thừa trên R2)
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!formData) return;
+    setSaving(true);
+    try {
+      const payload = {
+        ...formData,
+        image_url: formData.images[0] || '',
+        images: formData.images.slice(0, 8),
+      };
+
+      const res = await fetch('/api/products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+      if (res.ok) {
+        setNewlyUploadedUrls([]);
+        setIsEditing(false);
+        await loadProductDetail();
+      } else {
+        const err = await res.json();
+        alert(err.error || 'Lỗi khi lưu thay đổi');
+      }
+    } catch {
+      alert('Lỗi kết nối máy chủ');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading) {
     return (
-      <div style={{ padding: '40px', textAlign: 'center' }}>
-        <h2>Không tìm thấy sản phẩm hoặc lỗi kết nối.</h2>
-        <Link href="/inventory" style={{ color: '#0d56a6' }}>Quay lại trang Kho</Link>
+      <div style={{ padding: '40px', textAlign: 'center', fontFamily: 'Segoe UI, sans-serif', color: '#64748b' }}>
+        Đang tải chi tiết sản phẩm...
       </div>
     );
   }
 
-  const images = [
-    product.image_url || '/placeholder.png',
-    product.image_url || '/placeholder.png', 
-    product.image_url || '/placeholder.png'
-  ];
+  if (!product || !formData) {
+    return (
+      <div style={{ padding: '40px', textAlign: 'center', fontFamily: 'Segoe UI, sans-serif' }}>
+        <h2>Không tìm thấy sản phẩm hoặc lỗi kết nối.</h2>
+        <Link href="/products" style={{ color: '#0d56a6', fontWeight: 600 }}>
+          ← Quay lại Danh mục Hàng hoá
+        </Link>
+      </div>
+    );
+  }
+
+  const displayImages = isEditing ? formData.images : images;
+  const activeImage = displayImages[selectedImageIndex] || displayImages[0] || '';
+  const costPrice = Number(product.cost_price || 0);
+  const sellPrice = Number(product.sell_price || 0);
+  const stockQty = Number(product.stock_quantity || 0);
+  const profit = sellPrice - costPrice;
+  const margin = sellPrice > 0 ? ((profit / sellPrice) * 100).toFixed(1) : '0';
 
   return (
-    <div style={{ maxWidth: '1200px', margin: '0 auto', padding: '24px', fontFamily: 'Segoe UI, sans-serif' }}>
-      
-      {/* Breadcrumb / Nút quay lại */}
-      <div style={{ marginBottom: '24px', display: 'flex', alignItems: 'center', gap: '12px' }}>
-        <Link href="/inventory" style={{ textDecoration: 'none', color: '#64748b', fontSize: '14px', fontWeight: 600 }}>← Quay lại Kho</Link>
-        <span style={{ color: '#cbd5e1' }}>/</span>
-        <span style={{ color: '#0f172a', fontSize: '14px', fontWeight: 600 }}>Chi tiết Vật tư</span>
-      </div>
-
-      <div style={{ display: 'grid', gridTemplateColumns: '400px 1fr', gap: '32px', backgroundColor: '#fff', padding: '32px', borderRadius: '12px', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)' }}>
-        
-        {/* KHU VỰC HÌNH ẢNH (GALLERY) */}
-        <div>
-          {/* Ảnh chính */}
-          <div style={{ width: '100%', height: '400px', borderRadius: '8px', overflow: 'hidden', border: '1px solid #e2e8f0', marginBottom: '16px' }}>
-            <img src={images[0]} alt="Main" style={{ width: '100%', height: '100%', objectFit: 'contain', backgroundColor: '#f8fafc' }} />
-          </div>
-          {/* 3 Ảnh phụ (Thumbnails) */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px' }}>
-            {images.map((img, idx) => (
-              <div key={idx} style={{ height: '100px', borderRadius: '6px', border: '1px solid #cbd5e1', overflow: 'hidden', cursor: 'pointer' }}>
-                <img src={img} alt={`Thumb ${idx}`} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-              </div>
-            ))}
-          </div>
+    <div style={{ maxWidth: '1280px', margin: '0 auto', padding: '24px', fontFamily: 'Segoe UI, sans-serif' }}>
+      {/* Thanh Breadcrumb & Nút Chỉnh sửa nhanh */}
+      <div style={{ marginBottom: '20px', display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          <Link href="/products" style={{ textDecoration: 'none', color: '#0d56a6', fontSize: '14px', fontWeight: 600 }}>
+            ← Quay lại Danh mục Hàng hoá
+          </Link>
+          <span style={{ color: '#cbd5e1' }}>/</span>
+          <span style={{ color: '#0f172a', fontSize: '14px', fontWeight: 600 }}>
+            {isEditing ? 'Đang chỉnh sửa Sản phẩm' : 'Chi tiết Sản phẩm'}
+          </span>
         </div>
 
-        {/* KHU VỰC THÔNG TIN CHI TIẾT */}
-        <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-            <div>
-              <div style={{ display: 'inline-block', padding: '4px 10px', backgroundColor: '#eff6ff', color: '#1d4ed8', borderRadius: '4px', fontSize: '12px', fontWeight: 700, marginBottom: '12px' }}>
-                SKU: {product.sku}
-              </div>
-              <h1 style={{ fontSize: '28px', margin: '0 0 8px 0', color: '#0f172a' }}>{product.name}</h1>
-              <h2 style={{ fontSize: '18px', margin: '0 0 24px 0', color: '#64748b', fontWeight: 400 }}>{product.name_zh}</h2>
-            </div>
-            
-            {/* Tag Trạng thái tồn kho */}
-            <div style={{ padding: '8px 16px', backgroundColor: product.stock_quantity > 10 ? '#dcfce3' : '#fee2e2', color: product.stock_quantity > 10 ? '#16a34a' : '#dc2626', borderRadius: '8px', textAlign: 'center' }}>
-              <div style={{ fontSize: '12px', fontWeight: 600 }}>TỒN KHO</div>
-              <div style={{ fontSize: '24px', fontWeight: 800 }}>{product.stock_quantity} <span style={{ fontSize: '14px' }}>{product.unit}</span></div>
-            </div>
-          </div>
-
-          <div style={{ borderBottom: '1px solid #e2e8f0', margin: '24px 0' }}></div>
-
-          {/* CÁC THÔNG SỐ KỸ THUẬT */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', marginBottom: '32px' }}>
-            <div>
-              <p style={{ margin: '0 0 4px', fontSize: '13px', color: '#64748b' }}>Phân loại (Category):</p>
-              <p style={{ margin: 0, fontSize: '15px', fontWeight: 600, color: '#0f172a' }}>{product.category || 'Vật tư chung'}</p>
-            </div>
-            <div>
-              <p style={{ margin: '0 0 4px', fontSize: '13px', color: '#64748b' }}>Quy cách / Tiêu chuẩn (规格型号):</p>
-              <p style={{ margin: 0, fontSize: '15px', fontWeight: 600, color: '#0f172a' }}>{product.specifications || product.short_desc || 'Theo tiêu chuẩn NSX'}</p>
-            </div>
-          </div>
-
-          <div style={{ backgroundColor: '#f8fafc', padding: '20px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-            <h3 style={{ margin: '0 0 12px 0', fontSize: '15px', color: '#334155' }}>Mô tả chi tiết (详细描述)</h3>
-            <p style={{ margin: 0, fontSize: '14px', color: '#475569', lineHeight: '1.6' }}>
-              {product.description || 'Chưa có mô tả chi tiết cho sản phẩm này.'}
-            </p>
-          </div>
-
+        <div style={{ display: 'flex', gap: '10px' }}>
+          {!isEditing ? (
+            <button
+              type="button"
+              onClick={handleStartEdit}
+              style={{
+                backgroundColor: '#0d56a6',
+                color: '#ffffff',
+                border: 'none',
+                padding: '9px 18px',
+                borderRadius: '6px',
+                fontSize: '14px',
+                fontWeight: 600,
+                cursor: 'pointer',
+                boxShadow: '0 1px 2px rgba(0,0,0,0.08)',
+              }}
+            >
+              ✏️ Chỉnh sửa nhanh & Ảnh R2
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={handleCancelEdit}
+                disabled={saving}
+                style={{
+                  backgroundColor: '#ffffff',
+                  color: '#475569',
+                  border: '1px solid #cbd5e1',
+                  padding: '9px 16px',
+                  borderRadius: '6px',
+                  fontSize: '14px',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                Huỷ
+              </button>
+              <button
+                type="button"
+                onClick={handleSave}
+                disabled={saving || uploadingImage}
+                style={{
+                  backgroundColor: '#10b981',
+                  color: '#ffffff',
+                  border: 'none',
+                  padding: '9px 20px',
+                  borderRadius: '6px',
+                  fontSize: '14px',
+                  fontWeight: 600,
+                  cursor: saving ? 'not-allowed' : 'pointer',
+                  opacity: saving ? 0.7 : 1,
+                }}
+              >
+                {saving ? '⏳ Đang lưu...' : '💾 Lưu thay đổi'}
+              </button>
+            </>
+          )}
         </div>
       </div>
+
+      {/* KHỐI NỘI DUNG CHÍNH */}
+      <div style={{ display: 'grid', gridTemplateColumns: '420px 1fr', gap: '32px', backgroundColor: '#ffffff', padding: '32px', borderRadius: '12px', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)' }}>
+        {/* CỘT TRÁI: GALLERY HÌNH ẢNH NỀN TRẮNG (TỐI ĐA 8 ẢNH) */}
+        <div>
+          <div
+            onClick={() => {
+              if (!isEditing && activeImage) {
+                setIsZoomed(false);
+                setIsLightboxOpen(true);
+              }
+            }}
+            title={!isEditing && activeImage ? 'Bấm để phóng to ảnh' : ''}
+            style={{
+              position: 'relative',
+              width: '100%',
+              height: '400px',
+              borderRadius: '8px',
+              overflow: 'hidden',
+              border: '1px solid #e2e8f0',
+              backgroundColor: '#ffffff',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              padding: '16px',
+              marginBottom: '14px',
+              cursor: !isEditing && activeImage ? 'zoom-in' : 'default',
+            }}
+          >
+            {activeImage ? (
+              <>
+                <img
+                  src={activeImage}
+                  alt={product.name}
+                  style={{ width: '100%', height: '100%', objectFit: 'contain', backgroundColor: '#ffffff' }}
+                />
+                {!isEditing && (
+                  <span
+                    style={{
+                      position: 'absolute',
+                      bottom: '10px',
+                      right: '10px',
+                      backgroundColor: 'rgba(15, 23, 42, 0.72)',
+                      color: '#ffffff',
+                      fontSize: '12px',
+                      fontWeight: 600,
+                      padding: '5px 10px',
+                      borderRadius: '6px',
+                    }}
+                  >
+                    🔍 Bấm để phóng to
+                  </span>
+                )}
+              </>
+            ) : (
+              <div style={{ textAlign: 'center', color: '#94a3b8', fontSize: '14px' }}>
+                Chưa có hình ảnh sản phẩm
+              </div>
+            )}
+          </div>
+
+          {/* Dãy ảnh thu nhỏ (tối đa 8 ảnh) */}
+          {displayImages.length > 0 && (
+            <>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px' }}>
+                {displayImages.map((img, idx) => (
+                  <div
+                    key={idx}
+                    onClick={() => setSelectedImageIndex(idx)}
+                    style={{
+                      position: 'relative',
+                      height: '82px',
+                      borderRadius: '6px',
+                      border: selectedImageIndex === idx ? '2px solid #0d56a6' : '1px solid #cbd5e1',
+                      backgroundColor: '#ffffff',
+                      overflow: 'hidden',
+                      cursor: 'pointer',
+                      padding: '4px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      boxShadow: selectedImageIndex === idx ? '0 0 0 2px rgba(13,86,166,0.15)' : 'none',
+                    }}
+                  >
+                    <img
+                      src={img}
+                      alt={`Ảnh ${idx + 1}`}
+                      style={{ width: '100%', height: '100%', objectFit: 'contain', backgroundColor: '#ffffff' }}
+                    />
+                    {idx === 0 && (
+                      <span style={{ position: 'absolute', top: '2px', left: '2px', backgroundColor: '#0d56a6', color: '#fff', fontSize: '9px', fontWeight: 700, padding: '1px 4px', borderRadius: '3px' }}>
+                        Chính
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+              <div style={{ marginTop: '10px', textAlign: 'center', fontSize: '12px', color: '#64748b' }}>
+                Đang xem ảnh <strong>{Math.min(selectedImageIndex + 1, displayImages.length)}</strong> / {displayImages.length} (Tối đa 8 ảnh) • ĐVT:{' '}
+                <strong style={{ color: '#0f172a' }}>{isEditing ? formData.unit : product.unit || 'Cái'}</strong>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* CỘT PHẢI: CHẾ ĐỘ XEM HOẶC FORM CHỈNH SỬA NHANH + QUẢN LÝ 8 ẢNH R2 */}
+        {isEditing ? (
+          <form onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
+                  Mã SKU *
+                </label>
+                <input
+                  required
+                  value={formData.sku}
+                  onChange={(e) => setFormData({ ...formData, sku: e.target.value })}
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
+                  Danh Mục (Category)
+                </label>
+                <input
+                  value={formData.category}
+                  onChange={(e) => setFormData({ ...formData, category: e.target.value })}
+                  placeholder="VD: Vật tư tiêu hao, Phòng sạch ESD..."
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
+                />
+              </div>
+
+              <div style={{ gridColumn: 'span 2' }}>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
+                  Tên Hàng Hoá (Tiếng Việt) *
+                </label>
+                <input
+                  required
+                  value={formData.name}
+                  onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
+                  Tên Tiếng Trung (中文名称)
+                </label>
+                <input
+                  value={formData.name_zh}
+                  onChange={(e) => setFormData({ ...formData, name_zh: e.target.value })}
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
+                  Đơn vị tính (ĐVT)
+                </label>
+                <input
+                  value={formData.unit}
+                  onChange={(e) => setFormData({ ...formData, unit: e.target.value })}
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
+                  Giá Vốn (VNĐ)
+                </label>
+                <input
+                  type="number"
+                  value={formData.cost_price}
+                  onChange={(e) => setFormData({ ...formData, cost_price: Number(e.target.value) })}
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
+                  Giá Bán B2B (VNĐ)
+                </label>
+                <input
+                  type="number"
+                  value={formData.sell_price}
+                  onChange={(e) => setFormData({ ...formData, sell_price: Number(e.target.value) })}
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
+                  Tồn Kho
+                </label>
+                <input
+                  type="number"
+                  value={formData.stock_quantity}
+                  onChange={(e) => setFormData({ ...formData, stock_quantity: Number(e.target.value) })}
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
+                  Quy Cách / Tiêu chuẩn (规格型号)
+                </label>
+                <input
+                  value={formData.specification}
+                  onChange={(e) => setFormData({ ...formData, specification: e.target.value })}
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
+                />
+              </div>
+            </div>
+
+            {/* KHU VỰC QUẢN LÝ 8 ẢNH CLOUDFLARE R2 TRỰC TIẾP */}
+            <div style={{ backgroundColor: '#f8fafc', padding: '16px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                <span style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a' }}>
+                  Quản lý hình ảnh Cloudflare R2 ({formData.images.length}/8 ảnh)
+                </span>
+                {formData.images.length < 8 && (
+                  <label
+                    style={{
+                      backgroundColor: '#0d56a6',
+                      color: '#ffffff',
+                      padding: '6px 12px',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {uploadingImage ? '⏳ Đang tải lên R2...' : '+ Tải thêm ảnh R2'}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      onChange={handleImageUpload}
+                      style={{ display: 'none' }}
+                      disabled={uploadingImage}
+                    />
+                  </label>
+                )}
+              </div>
+
+              {/* Dán thêm link R2 thủ công */}
+              {formData.images.length < 8 && (
+                <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
+                  <input
+                    type="text"
+                    placeholder="Dán link ảnh R2 (https://erp-cdn.sayda.vn/products/...)"
+                    value={manualImageUrl}
+                    onChange={(e) => setManualImageUrl(e.target.value)}
+                    style={{ flex: 1, padding: '7px 10px', fontSize: '12px', border: '1px solid #cbd5e1', borderRadius: '6px', backgroundColor: '#ffffff' }}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddManualUrl}
+                    style={{ padding: '7px 12px', fontSize: '12px', fontWeight: 600, backgroundColor: '#e2e8f0', color: '#1e293b', border: 'none', borderRadius: '6px', cursor: 'pointer' }}
+                  >
+                    Thêm link
+                  </button>
+                </div>
+              )}
+
+              {/* Danh sách chi tiết từng ảnh & link R2 */}
+              {formData.images.length === 0 ? (
+                <div style={{ fontSize: '12px', color: '#94a3b8', textAlign: 'center', padding: '12px 0' }}>
+                  Chưa có ảnh nào. Hãy tải ảnh lên R2 hoặc dán link (tối đa 8 ảnh).
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '260px', overflowY: 'auto' }}>
+                  {formData.images.map((url, idx) => (
+                    <div
+                      key={idx}
+                      onClick={() => setSelectedImageIndex(idx)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '10px',
+                        backgroundColor: '#ffffff',
+                        padding: '8px',
+                        borderRadius: '6px',
+                        border: idx === 0 ? '1.5px solid #0d56a6' : '1px solid #e2e8f0',
+                      }}
+                    >
+                      <img
+                        src={url}
+                        alt={`Ảnh ${idx + 1}`}
+                        style={{ width: '42px', height: '42px', objectFit: 'contain', backgroundColor: '#ffffff', borderRadius: '4px', border: '1px solid #e2e8f0', flexShrink: 0 }}
+                      />
+
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '3px' }}>
+                          <span style={{ fontSize: '11px', fontWeight: 700, color: idx === 0 ? '#0d56a6' : '#64748b' }}>
+                            {idx === 0 ? '★ Ảnh đại diện chính' : `Ảnh phụ #${idx + 1}`}
+                          </span>
+                          {idx > 0 && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleSetMainImage(idx);
+                              }}
+                              style={{ fontSize: '11px', color: '#2563eb', background: 'none', border: 'none', cursor: 'pointer', padding: 0, textDecoration: 'underline' }}
+                            >
+                              Đặt làm ảnh chính
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          readOnly
+                          value={url}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            (e.target as HTMLInputElement).select();
+                          }}
+                          style={{ width: '100%', fontSize: '11px', color: '#334155', backgroundColor: '#f1f5f9', border: '1px solid #e2e8f0', borderRadius: '4px', padding: '4px 8px', fontFamily: 'monospace' }}
+                        />
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          navigator.clipboard?.writeText(url);
+                          alert('Đã copy link ảnh R2!');
+                        }}
+                        style={{ padding: '5px 8px', fontSize: '11px', fontWeight: 600, backgroundColor: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', borderRadius: '4px', cursor: 'pointer', flexShrink: 0 }}
+                      >
+                        Copy
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleRemoveImage(idx);
+                        }}
+                        style={{ padding: '5px 8px', fontSize: '11px', fontWeight: 600, backgroundColor: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '4px', cursor: 'pointer', flexShrink: 0 }}
+                      >
+                        Xoá
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </form>
+        ) : (
+          /* CHẾ ĐỘ XEM CHI TIẾT */
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px' }}>
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
+                  <span style={{ padding: '4px 10px', backgroundColor: '#eff6ff', color: '#1d4ed8', borderRadius: '4px', fontSize: '12px', fontWeight: 700 }}>
+                    SKU: {product.sku}
+                  </span>
+                  <span style={{ padding: '4px 12px', backgroundColor: '#eef2ff', color: '#4338ca', borderRadius: '999px', fontSize: '12px', fontWeight: 600 }}>
+                    📂 {product.category || 'Chưa phân loại'}
+                  </span>
+                </div>
+                <h1 style={{ fontSize: '26px', margin: '0 0 6px 0', color: '#0f172a' }}>{product.name}</h1>
+                {product.name_zh && (
+                  <h2 style={{ fontSize: '17px', margin: 0, color: '#0d56a6', fontWeight: 500 }}>{product.name_zh}</h2>
+                )}
+              </div>
+
+              <div style={{ padding: '10px 18px', backgroundColor: stockQty > 10 ? '#dcfce7' : '#fee2e2', color: stockQty > 10 ? '#15803d' : '#dc2626', borderRadius: '8px', textAlign: 'center', flexShrink: 0 }}>
+                <div style={{ fontSize: '11px', fontWeight: 700, letterSpacing: '0.5px' }}>TỒN KHO</div>
+                <div style={{ fontSize: '24px', fontWeight: 800 }}>
+                  {stockQty} <span style={{ fontSize: '13px', fontWeight: 600 }}>{product.unit || 'Cái'}</span>
+                </div>
+              </div>
+            </div>
+
+            <div style={{ borderBottom: '1px solid #e2e8f0', margin: '20px 0' }}></div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '14px', marginBottom: '24px' }}>
+              <div style={{ backgroundColor: '#f8fafc', padding: '14px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+                <div style={{ fontSize: '12px', color: '#64748b', marginBottom: '4px' }}>Giá Vốn (成本价)</div>
+                <div style={{ fontSize: '18px', fontWeight: 700, color: '#334155' }}>
+                  {costPrice.toLocaleString('vi-VN')} ₫
+                </div>
+              </div>
+              <div style={{ backgroundColor: '#f0fdf4', padding: '14px', borderRadius: '8px', border: '1px solid #bbf7d0' }}>
+                <div style={{ fontSize: '12px', color: '#166534', marginBottom: '4px' }}>Giá Bán B2B (销售价)</div>
+                <div style={{ fontSize: '18px', fontWeight: 700, color: '#15803d' }}>
+                  {sellPrice.toLocaleString('vi-VN')} ₫
+                </div>
+              </div>
+              <div style={{ backgroundColor: '#eff6ff', padding: '14px', borderRadius: '8px', border: '1px solid #bfdbfe' }}>
+                <div style={{ fontSize: '12px', color: '#1e40af', marginBottom: '4px' }}>Biên Lợi Nhuận</div>
+                <div style={{ fontSize: '18px', fontWeight: 700, color: '#1d4ed8' }}>
+                  {margin}%
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', marginBottom: '24px' }}>
+              <div>
+                <p style={{ margin: '0 0 4px', fontSize: '13px', color: '#64748b' }}>Danh mục hàng hoá (Category):</p>
+                <p style={{ margin: 0, fontSize: '15px', fontWeight: 600, color: '#0f172a' }}>{product.category || 'Chưa phân loại'}</p>
+              </div>
+              <div>
+                <p style={{ margin: '0 0 4px', fontSize: '13px', color: '#64748b' }}>Quy cách / Tiêu chuẩn (规格型号):</p>
+                <p style={{ margin: 0, fontSize: '15px', fontWeight: 600, color: '#0f172a' }}>
+                  {product.specification || 'Theo tiêu chuẩn NSX'}
+                </p>
+              </div>
+            </div>
+
+            <div style={{ backgroundColor: '#f8fafc', padding: '18px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+              <h3 style={{ margin: '0 0 8px 0', fontSize: '14px', color: '#334155' }}>Quy cách & Mô tả chi tiết (详细描述)</h3>
+              <p style={{ margin: 0, fontSize: '14px', color: '#475569', lineHeight: '1.6', whiteSpace: 'pre-line' }}>
+                {product.specification || 'Chưa có mô tả chi tiết cho sản phẩm này.'}
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* LỊCH SỬ BIẾN ĐỘNG KHO */}
+      <div style={{ marginTop: '24px', backgroundColor: '#ffffff', padding: '24px', borderRadius: '12px', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)' }}>
+        <h3 style={{ margin: '0 0 16px 0', fontSize: '16px', color: '#0f172a' }}>
+          Lịch sử Xuất / Nhập Kho gần đây
+        </h3>
+        {transactions.length === 0 ? (
+          <p style={{ margin: 0, fontSize: '14px', color: '#94a3b8' }}>Chưa có giao dịch kho nào cho mã SKU này.</p>
+        ) : (
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '14px' }}>
+            <thead>
+              <tr style={{ backgroundColor: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left' }}>
+                <th style={{ padding: '10px' }}>Thời gian</th>
+                <th style={{ padding: '10px' }}>Loại giao dịch</th>
+                <th style={{ padding: '10px', textAlign: 'right' }}>Số lượng</th>
+                <th style={{ padding: '10px' }}>Ghi chú / Chứng từ</th>
+              </tr>
+            </thead>
+            <tbody>
+              {transactions.map((tx: any) => (
+                <tr key={tx.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                  <td style={{ padding: '10px', color: '#64748b' }}>
+                    {tx.created_at ? new Date(tx.created_at).toLocaleString('vi-VN') : '-'}
+                  </td>
+                  <td style={{ padding: '10px', fontWeight: 600 }}>{tx.type || tx.transaction_type || '-'}</td>
+                  <td style={{ padding: '10px', textAlign: 'right', fontWeight: 700 }}>{tx.quantity}</td>
+                  <td style={{ padding: '10px', color: '#475569' }}>{tx.note || tx.reference_code || '-'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {/* MODAL LIGHTBOX PHÓNG TO ẢNH TOÀN MÀN HÌNH */}
+      {isLightboxOpen && activeImage && (
+        <div
+          onClick={() => {
+            setIsLightboxOpen(false);
+            setIsZoomed(false);
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(15, 23, 42, 0.92)',
+            zIndex: 10000,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '20px',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              position: 'absolute',
+              top: '16px',
+              left: '24px',
+              right: '24px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              color: '#ffffff',
+            }}
+          >
+            <div style={{ fontSize: '14px', fontWeight: 600 }}>
+              {product.sku} — {product.name} ({selectedImageIndex + 1}/{images.length})
+            </div>
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => setIsZoomed((z) => !z)}
+                style={{
+                  padding: '7px 14px',
+                  borderRadius: '6px',
+                  border: '1px solid rgba(255,255,255,0.3)',
+                  backgroundColor: 'rgba(255,255,255,0.12)',
+                  color: '#ffffff',
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                {isZoomed ? 'Thu nhỏ (100%)' : '🔍 Phóng to (200%)'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsLightboxOpen(false);
+                  setIsZoomed(false);
+                }}
+                style={{
+                  padding: '7px 14px',
+                  borderRadius: '6px',
+                  border: 'none',
+                  backgroundColor: '#ef4444',
+                  color: '#ffffff',
+                  fontSize: '13px',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                ✕ Đóng (ESC)
+              </button>
+            </div>
+          </div>
+
+          {images.length > 1 && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                handlePrevImage();
+              }}
+              style={{
+                position: 'absolute',
+                left: '20px',
+                top: '50%',
+                transform: 'translateY(-50%)',
+                width: '44px',
+                height: '44px',
+                borderRadius: '999px',
+                border: 'none',
+                backgroundColor: 'rgba(255,255,255,0.18)',
+                color: '#ffffff',
+                fontSize: '20px',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              ‹
+            </button>
+          )}
+
+          <div
+            onClick={(e) => {
+              e.stopPropagation();
+              setIsZoomed((z) => !z);
+            }}
+            style={{
+              maxWidth: '88vw',
+              maxHeight: '78vh',
+              backgroundColor: '#ffffff',
+              borderRadius: '10px',
+              padding: '16px',
+              overflow: isZoomed ? 'auto' : 'hidden',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              cursor: isZoomed ? 'zoom-out' : 'zoom-in',
+            }}
+          >
+            <img
+              src={activeImage}
+              alt={product.name}
+              style={{
+                maxWidth: isZoomed ? 'none' : '82vw',
+                maxHeight: isZoomed ? 'none' : '72vh',
+                width: isZoomed ? '1400px' : 'auto',
+                objectFit: 'contain',
+                backgroundColor: '#ffffff',
+                transition: 'all 0.2s ease',
+              }}
+            />
+          </div>
+
+          {images.length > 1 && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleNextImage();
+              }}
+              style={{
+                position: 'absolute',
+                right: '20px',
+                top: '50%',
+                transform: 'translateY(-50%)',
+                width: '44px',
+                height: '44px',
+                borderRadius: '999px',
+                border: 'none',
+                backgroundColor: 'rgba(255,255,255,0.18)',
+                color: '#ffffff',
+                fontSize: '20px',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              ›
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }
