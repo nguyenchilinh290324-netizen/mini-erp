@@ -11,6 +11,7 @@ async function ensureColumns(client: any) {
     ALTER TABLE products ADD COLUMN IF NOT EXISTS name_zh VARCHAR(255) DEFAULT '';
     ALTER TABLE products ADD COLUMN IF NOT EXISTS specification TEXT DEFAULT '';
     ALTER TABLE products ADD COLUMN IF NOT EXISTS category VARCHAR(255) DEFAULT '';
+    ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_name VARCHAR(255) DEFAULT '';
     ALTER TABLE products ADD COLUMN IF NOT EXISTS image_url TEXT DEFAULT '';
     ALTER TABLE products ADD COLUMN IF NOT EXISTS images TEXT[] DEFAULT ARRAY[]::TEXT[];
   `);
@@ -28,7 +29,6 @@ function normalizeImages(images: any, fallbackImageUrl?: string): string[] {
   return Array.from(new Set(list)).slice(0, 8);
 }
 
-// Trích xuất key của file trên R2 từ URL công khai hoặc đường dẫn tương đối
 function extractR2Key(fileUrl: string): string | null {
   try {
     const trimmed = (fileUrl || '').trim();
@@ -53,7 +53,6 @@ function extractR2Key(fileUrl: string): string | null {
   }
 }
 
-// Xoá các file ảnh R2 không còn được sản phẩm nào trong DB sử dụng
 async function deleteUnusedR2Images(client: any, candidateUrls: string[]) {
   const uniqueUrls = Array.from(new Set(candidateUrls.filter(Boolean)));
   for (const url of uniqueUrls) {
@@ -89,7 +88,8 @@ export async function GET(req: Request) {
     if (id) {
       const productRes = await client.query(
         `SELECT id, sku, name, COALESCE(name_zh, '') as name_zh, COALESCE(specification, '') as specification,
-                COALESCE(category, '') as category, COALESCE(unit, 'Cái') as unit,
+                COALESCE(category, '') as category, COALESCE(supplier_name, '') as supplier_name,
+                COALESCE(unit, 'Cái') as unit,
                 COALESCE(cost_price, 0) as cost_price, COALESCE(sell_price, 0) as sell_price,
                 COALESCE(stock_quantity, 0) as stock_quantity, COALESCE(image_url, '') as image_url,
                 COALESCE(images, ARRAY[]::TEXT[]) as images
@@ -121,7 +121,8 @@ export async function GET(req: Request) {
 
     const result = await client.query(`
       SELECT id, sku, name, COALESCE(name_zh, '') as name_zh, COALESCE(specification, '') as specification,
-             COALESCE(category, '') as category, COALESCE(unit, 'Cái') as unit,
+             COALESCE(category, '') as category, COALESCE(supplier_name, '') as supplier_name,
+             COALESCE(unit, 'Cái') as unit,
              COALESCE(cost_price, 0) as cost_price, COALESCE(sell_price, 0) as sell_price,
              COALESCE(stock_quantity, 0) as stock_quantity, COALESCE(image_url, '') as image_url,
              COALESCE(images, ARRAY[]::TEXT[]) as images
@@ -161,13 +162,14 @@ export async function POST(req: Request) {
         const mainImg = normalizedImgs[0] || '';
 
         await client.query(
-          `INSERT INTO products (sku, name, name_zh, specification, category, unit, cost_price, sell_price, stock_quantity, image_url, images)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+          `INSERT INTO products (sku, name, name_zh, specification, category, supplier_name, unit, cost_price, sell_price, stock_quantity, image_url, images)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
            ON CONFLICT (sku) DO UPDATE SET
              name = EXCLUDED.name,
              name_zh = EXCLUDED.name_zh,
              specification = EXCLUDED.specification,
              category = EXCLUDED.category,
+             supplier_name = CASE WHEN EXCLUDED.supplier_name != '' THEN EXCLUDED.supplier_name ELSE products.supplier_name END,
              unit = EXCLUDED.unit,
              cost_price = EXCLUDED.cost_price,
              sell_price = EXCLUDED.sell_price,
@@ -180,6 +182,7 @@ export async function POST(req: Request) {
             String(item.name_zh || '').trim(),
             String(item.specification || '').trim(),
             String(item.category || '').trim(),
+            String(item.supplier_name || '').trim(),
             String(item.unit || 'Cái').trim(),
             Number(item.cost_price || 0),
             Number(item.sell_price || 0),
@@ -201,6 +204,7 @@ export async function POST(req: Request) {
       name_zh,
       specification,
       category,
+      supplier_name,
       unit,
       cost_price,
       sell_price,
@@ -213,7 +217,6 @@ export async function POST(req: Request) {
     const mainImageUrl = normalizedImgs[0] || '';
 
     if (id) {
-      // Lấy danh sách ảnh cũ trước khi UPDATE để đối chiếu xoá file thừa trên R2
       const oldRes = await client.query(
         `SELECT COALESCE(image_url, '') as image_url, COALESCE(images, ARRAY[]::TEXT[]) as images FROM products WHERE id = $1`,
         [id]
@@ -226,15 +229,16 @@ export async function POST(req: Request) {
       await client.query(
         `UPDATE products
          SET sku = $1, name = $2, name_zh = $3, specification = $4, category = $5,
-             unit = $6, cost_price = $7, sell_price = $8, stock_quantity = $9,
-             image_url = $10, images = $11
-         WHERE id = $12`,
+             supplier_name = $6, unit = $7, cost_price = $8, sell_price = $9, stock_quantity = $10,
+             image_url = $11, images = $12
+         WHERE id = $13`,
         [
           sku,
           name,
           name_zh || '',
           specification || '',
           category || '',
+          supplier_name || '',
           unit || 'Cái',
           Number(cost_price || 0),
           Number(sell_price || 0),
@@ -245,7 +249,6 @@ export async function POST(req: Request) {
         ]
       );
 
-      // Các ảnh nằm trong danh sách cũ nhưng không còn trong danh sách mới -> Tự động xoá khỏi R2
       const removedImages = oldImages.filter((oldUrl) => !normalizedImgs.includes(oldUrl));
       if (removedImages.length > 0) {
         await deleteUnusedR2Images(client, removedImages);
@@ -254,14 +257,15 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: 'Cập nhật thành công' });
     } else {
       await client.query(
-        `INSERT INTO products (sku, name, name_zh, specification, category, unit, cost_price, sell_price, stock_quantity, image_url, images)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        `INSERT INTO products (sku, name, name_zh, specification, category, supplier_name, unit, cost_price, sell_price, stock_quantity, image_url, images)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
         [
           sku,
           name,
           name_zh || '',
           specification || '',
           category || '',
+          supplier_name || '',
           unit || 'Cái',
           Number(cost_price || 0),
           Number(sell_price || 0),

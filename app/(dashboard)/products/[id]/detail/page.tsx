@@ -11,6 +11,7 @@ interface ProductDetail {
   name_zh: string;
   specification: string;
   category: string;
+  supplier_name: string;
   unit: string;
   cost_price: number;
   sell_price: number;
@@ -24,13 +25,13 @@ export default function ProductDetailPage() {
   const id = params?.id as string;
 
   const [product, setProduct] = useState<ProductDetail | null>(null);
+  const [supplierOptions, setSupplierOptions] = useState<string[]>([]);
   const [transactions, setTransactions] = useState<any[]>([]);
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
   const [isZoomed, setIsZoomed] = useState(false);
   const [loading, setLoading] = useState(true);
 
-  // State cho chế độ Chỉnh sửa nhanh & Quản lý 8 ảnh R2
   const [isEditing, setIsEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
@@ -59,6 +60,7 @@ export default function ProductDetailPage() {
           name_zh: data.product.name_zh || '',
           specification: data.product.specification || data.product.specifications || '',
           category: data.product.category || '',
+          supplier_name: data.product.supplier_name || '',
           unit: data.product.unit || 'Cái',
           cost_price: Number(data.product.cost_price || 0),
           sell_price: Number(data.product.sell_price || 0),
@@ -79,6 +81,21 @@ export default function ProductDetailPage() {
     }
   }, [id]);
 
+  // Lấy gợi ý danh sách Nhà cung cấp
+  // Lấy gợi ý danh sách Nhà cung cấp
+  useEffect(() => {
+    fetch('/api/suppliers')
+      .then((res) => (res.ok ? res.json() : []))
+      .then((data) => {
+        const list = Array.isArray(data) ? data : data.suppliers || [];
+        const names: string[] = list
+          .map((s: any) => String(s.name || s.company_name || '').trim())
+          .filter((name: string): name is string => Boolean(name));
+        setSupplierOptions(Array.from(new Set<string>(names)).sort());
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     loadProductDetail();
   }, [loadProductDetail]);
@@ -97,7 +114,6 @@ export default function ProductDetailPage() {
     setSelectedImageIndex((prev) => (prev + 1) % images.length);
   }, [images.length]);
 
-  // Hỗ trợ phím ESC, mũi tên trái/phải khi mở Lightbox
   useEffect(() => {
     if (!isLightboxOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -114,7 +130,6 @@ export default function ProductDetailPage() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isLightboxOpen, handlePrevImage, handleNextImage]);
 
-  // Bắt đầu chế độ Chỉnh sửa nhanh
   const handleStartEdit = () => {
     if (!product) return;
     setFormData({
@@ -126,7 +141,6 @@ export default function ProductDetailPage() {
     setIsEditing(true);
   };
 
-  // Huỷ chỉnh sửa & tự dọn các ảnh mới upload tạm lên R2 nếu chưa lưu
   const handleCancelEdit = async () => {
     if (newlyUploadedUrls.length > 0) {
       await Promise.all(
@@ -140,7 +154,6 @@ export default function ProductDetailPage() {
     setIsEditing(false);
   };
 
-  // Upload nhiều ảnh lên Cloudflare R2 (tối đa 8 ảnh)
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!formData) return;
     const files = Array.from(e.target.files || []);
@@ -189,7 +202,6 @@ export default function ProductDetailPage() {
     }
   };
 
-  // Thêm link ảnh R2 thủ công
   const handleAddManualUrl = () => {
     if (!formData) return;
     const url = manualImageUrl.trim();
@@ -210,7 +222,6 @@ export default function ProductDetailPage() {
     setManualImageUrl('');
   };
 
-  // Xoá 1 ảnh khỏi danh sách (nếu là ảnh mới upload tạm thì xoá ngay trên R2; ảnh cũ sẽ tự xoá khi bấm Lưu)
   const handleRemoveImage = async (index: number) => {
     if (!formData) return;
     const targetUrl = formData.images[index];
@@ -230,7 +241,6 @@ export default function ProductDetailPage() {
     });
   };
 
-  // Đặt ảnh làm ảnh đại diện chính (vị trí 0)
   const handleSetMainImage = (index: number) => {
     if (!formData || index === 0) return;
     setFormData((prev) => {
@@ -245,7 +255,6 @@ export default function ProductDetailPage() {
     });
   };
 
-  // Lưu cập nhật sản phẩm & 8 ảnh lên Neon DB (backend tự dọn ảnh cũ thừa trên R2)
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData) return;
@@ -440,7 +449,6 @@ export default function ProductDetailPage() {
             )}
           </div>
 
-          {/* Dãy ảnh thu nhỏ (tối đa 8 ảnh) */}
           {displayImages.length > 0 && (
             <>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px' }}>
@@ -484,7 +492,7 @@ export default function ProductDetailPage() {
           )}
         </div>
 
-        {/* CỘT PHẢI: CHẾ ĐỘ XEM HOẶC FORM CHỈNH SỬA NHANH + QUẢN LÝ 8 ẢNH R2 */}
+        {/* CỘT PHẢI: CHẾ ĐỘ CHỈNH SỬA HOẶC XEM CHI TIẾT */}
         {isEditing ? (
           <form onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
@@ -502,12 +510,11 @@ export default function ProductDetailPage() {
 
               <div>
                 <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
-                  Danh Mục (Category)
+                  Đơn vị tính (ĐVT)
                 </label>
                 <input
-                  value={formData.category}
-                  onChange={(e) => setFormData({ ...formData, category: e.target.value })}
-                  placeholder="VD: Vật tư tiêu hao, Phòng sạch ESD..."
+                  value={formData.unit}
+                  onChange={(e) => setFormData({ ...formData, unit: e.target.value })}
                   style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
                 />
               </div>
@@ -526,6 +533,36 @@ export default function ProductDetailPage() {
 
               <div>
                 <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
+                  Phân Loại / Danh Mục (Category)
+                </label>
+                <input
+                  value={formData.category}
+                  onChange={(e) => setFormData({ ...formData, category: e.target.value })}
+                  placeholder="VD: Vật tư tiêu hao, Phòng sạch ESD..."
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
+                  Nhà Cung Cấp (Supplier)
+                </label>
+                <input
+                  list="detail-supplier-suggestions"
+                  value={formData.supplier_name}
+                  onChange={(e) => setFormData({ ...formData, supplier_name: e.target.value })}
+                  placeholder="Chọn hoặc nhập tên nhà cung cấp..."
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
+                />
+                <datalist id="detail-supplier-suggestions">
+                  {supplierOptions.map((sup) => (
+                    <option key={sup} value={sup} />
+                  ))}
+                </datalist>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
                   Tên Tiếng Trung (中文名称)
                 </label>
                 <input
@@ -537,11 +574,11 @@ export default function ProductDetailPage() {
 
               <div>
                 <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
-                  Đơn vị tính (ĐVT)
+                  Quy Cách / Tiêu chuẩn (规格型号)
                 </label>
                 <input
-                  value={formData.unit}
-                  onChange={(e) => setFormData({ ...formData, unit: e.target.value })}
+                  value={formData.specification}
+                  onChange={(e) => setFormData({ ...formData, specification: e.target.value })}
                   style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
                 />
               </div>
@@ -570,7 +607,7 @@ export default function ProductDetailPage() {
                 />
               </div>
 
-              <div>
+              <div style={{ gridColumn: 'span 2' }}>
                 <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
                   Tồn Kho
                 </label>
@@ -578,17 +615,6 @@ export default function ProductDetailPage() {
                   type="number"
                   value={formData.stock_quantity}
                   onChange={(e) => setFormData({ ...formData, stock_quantity: Number(e.target.value) })}
-                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
-                />
-              </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
-                  Quy Cách / Tiêu chuẩn (规格型号)
-                </label>
-                <input
-                  value={formData.specification}
-                  onChange={(e) => setFormData({ ...formData, specification: e.target.value })}
                   style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px' }}
                 />
               </div>
@@ -625,7 +651,6 @@ export default function ProductDetailPage() {
                 )}
               </div>
 
-              {/* Dán thêm link R2 thủ công */}
               {formData.images.length < 8 && (
                 <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
                   <input
@@ -645,7 +670,6 @@ export default function ProductDetailPage() {
                 </div>
               )}
 
-              {/* Danh sách chi tiết từng ảnh & link R2 */}
               {formData.images.length === 0 ? (
                 <div style={{ fontSize: '12px', color: '#94a3b8', textAlign: 'center', padding: '12px 0' }}>
                   Chưa có ảnh nào. Hãy tải ảnh lên R2 hoặc dán link (tối đa 8 ảnh).
@@ -731,16 +755,19 @@ export default function ProductDetailPage() {
             </div>
           </form>
         ) : (
-          /* CHẾ ĐỘ XEM CHI TIẾT */
+          /* CHẾ ĐỘ XEM CHI TIẾT: HIỂN THỊ ĐẦY ĐỦ NHÀ CUNG CẤP & PHÂN LOẠI */
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px' }}>
               <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
                   <span style={{ padding: '4px 10px', backgroundColor: '#eff6ff', color: '#1d4ed8', borderRadius: '4px', fontSize: '12px', fontWeight: 700 }}>
                     SKU: {product.sku}
                   </span>
                   <span style={{ padding: '4px 12px', backgroundColor: '#eef2ff', color: '#4338ca', borderRadius: '999px', fontSize: '12px', fontWeight: 600 }}>
                     📂 {product.category || 'Chưa phân loại'}
+                  </span>
+                  <span style={{ padding: '4px 12px', backgroundColor: '#fef3c7', color: '#92400e', borderRadius: '999px', fontSize: '12px', fontWeight: 600, border: '1px solid #fde68a' }}>
+                    🏭 NCC: {product.supplier_name || 'Chưa cập nhật NCC'}
                   </span>
                 </div>
                 <h1 style={{ fontSize: '26px', margin: '0 0 6px 0', color: '#0f172a' }}>{product.name}</h1>
@@ -780,13 +807,28 @@ export default function ProductDetailPage() {
               </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', marginBottom: '24px' }}>
+            {/* THÔNG TIN PHÂN LOẠI, NHÀ CUNG CẤP & QUY CÁCH */}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', marginBottom: '24px', backgroundColor: '#f8fafc', padding: '16px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
               <div>
-                <p style={{ margin: '0 0 4px', fontSize: '13px', color: '#64748b' }}>Danh mục hàng hoá (Category):</p>
-                <p style={{ margin: 0, fontSize: '15px', fontWeight: 600, color: '#0f172a' }}>{product.category || 'Chưa phân loại'}</p>
+                <p style={{ margin: '0 0 4px', fontSize: '12px', color: '#64748b' }}>Phân loại / Danh mục (Category):</p>
+                <p style={{ margin: 0, fontSize: '15px', fontWeight: 700, color: '#4338ca' }}>
+                  {product.category || 'Chưa phân loại'}
+                </p>
               </div>
               <div>
-                <p style={{ margin: '0 0 4px', fontSize: '13px', color: '#64748b' }}>Quy cách / Tiêu chuẩn (规格型号):</p>
+                <p style={{ margin: '0 0 4px', fontSize: '12px', color: '#64748b' }}>Nhà cung cấp nguồn (Supplier):</p>
+                <p style={{ margin: 0, fontSize: '15px', fontWeight: 700, color: '#92400e' }}>
+                  {product.supplier_name || 'Chưa cập nhật nhà cung cấp'}
+                </p>
+              </div>
+              <div>
+                <p style={{ margin: '0 0 4px', fontSize: '12px', color: '#64748b' }}>Đơn vị tính (ĐVT):</p>
+                <p style={{ margin: 0, fontSize: '15px', fontWeight: 600, color: '#0f172a' }}>
+                  {product.unit || 'Cái'}
+                </p>
+              </div>
+              <div>
+                <p style={{ margin: '0 0 4px', fontSize: '12px', color: '#64748b' }}>Quy cách / Tiêu chuẩn (规格型号):</p>
                 <p style={{ margin: 0, fontSize: '15px', fontWeight: 600, color: '#0f172a' }}>
                   {product.specification || 'Theo tiêu chuẩn NSX'}
                 </p>

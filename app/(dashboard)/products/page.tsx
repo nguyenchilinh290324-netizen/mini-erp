@@ -11,6 +11,7 @@ interface Product {
   name_zh: string;
   specification: string;
   category: string;
+  supplier_name: string;
   unit: string;
   cost_price: number;
   sell_price: number;
@@ -25,6 +26,7 @@ const initialForm: Product = {
   name_zh: '',
   specification: '',
   category: '',
+  supplier_name: '',
   unit: 'Cái',
   cost_price: 0,
   sell_price: 0,
@@ -35,8 +37,10 @@ const initialForm: Product = {
 
 export default function ProductsPage() {
   const [products, setProducts] = useState<Product[]>([]);
+  const [supplierOptions, setSupplierOptions] = useState<string[]>([]);
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('ALL');
+  const [showSupplierCol, setShowSupplierCol] = useState(false); // Mặc định ẩn cột NCC ở danh mục lớn
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [formData, setFormData] = useState<Product>(initialForm);
@@ -54,6 +58,7 @@ export default function ProductsPage() {
         setProducts(
           data.map((p: any) => ({
             ...p,
+            supplier_name: p.supplier_name || '',
             images:
               Array.isArray(p.images) && p.images.length > 0
                 ? p.images
@@ -70,8 +75,25 @@ export default function ProductsPage() {
     }
   };
 
+  // Tải thêm danh sách NCC từ module /api/suppliers (nếu có) để gợi ý khi nhập
+  const fetchSuppliers = async () => {
+    try {
+      const res = await fetch('/api/suppliers');
+      if (!res.ok) return;
+      const data = await res.json();
+      const list = Array.isArray(data) ? data : data.suppliers || [];
+      const names = list
+        .map((s: any) => String(s.name || s.company_name || '').trim())
+        .filter(Boolean);
+      setSupplierOptions(Array.from(new Set(names)));
+    } catch {
+      // Bỏ qua nếu chưa có dữ liệu suppliers
+    }
+  };
+
   useEffect(() => {
     fetchProducts();
+    fetchSuppliers();
   }, []);
 
   const categories = useMemo(() => {
@@ -84,7 +106,16 @@ export default function ProductsPage() {
     return Array.from(set).sort();
   }, [products]);
 
-  // Mở modal Sửa và nạp đầy đủ mảng link ảnh R2 hiện có
+  const allSupplierSuggestions = useMemo(() => {
+    const set = new Set<string>(supplierOptions);
+    products.forEach((p) => {
+      if (p.supplier_name && p.supplier_name.trim() !== '') {
+        set.add(p.supplier_name.trim());
+      }
+    });
+    return Array.from(set).sort();
+  }, [products, supplierOptions]);
+
   const handleOpenEdit = (p: Product) => {
     const existingImages =
       Array.isArray(p.images) && p.images.length > 0
@@ -94,6 +125,7 @@ export default function ProductsPage() {
         : [];
     setFormData({
       ...p,
+      supplier_name: p.supplier_name || '',
       images: existingImages.slice(0, 8),
       image_url: existingImages[0] || p.image_url || '',
     });
@@ -102,7 +134,6 @@ export default function ProductsPage() {
     setIsModalOpen(true);
   };
 
-  // Đóng Modal an toàn: tự dọn các ảnh mới upload tạm lên R2 nếu bấm Huỷ
   const handleCloseModal = async () => {
     if (newlyUploadedUrls.length > 0) {
       await Promise.all(
@@ -115,7 +146,6 @@ export default function ProductsPage() {
     setIsModalOpen(false);
   };
 
-  // Upload 1 hoặc nhiều ảnh lên Cloudflare R2 (tối đa 8 ảnh)
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
@@ -154,7 +184,7 @@ export default function ProductsPage() {
           };
         });
       }
-    } catch (err) {
+    } catch {
       alert('Không thể kết nối API upload R2');
     } finally {
       setUploadingImage(false);
@@ -162,7 +192,6 @@ export default function ProductsPage() {
     }
   };
 
-  // Thêm link ảnh R2 thủ công
   const handleAddManualUrl = () => {
     const url = manualImageUrl.trim();
     if (!url) return;
@@ -181,7 +210,6 @@ export default function ProductsPage() {
     setManualImageUrl('');
   };
 
-  // Xoá 1 ảnh khỏi danh sách (nếu là ảnh vừa upload tạm trong phiên này thì xoá ngay trên R2)
   const handleRemoveImage = async (index: number) => {
     const targetUrl = formData.images[index];
     if (targetUrl && newlyUploadedUrls.includes(targetUrl)) {
@@ -199,7 +227,6 @@ export default function ProductsPage() {
     });
   };
 
-  // Đưa 1 ảnh lên vị trí số 1 (Ảnh đại diện chính)
   const handleSetMainImage = (index: number) => {
     if (index === 0) return;
     setFormData((prev) => {
@@ -213,7 +240,6 @@ export default function ProductsPage() {
     });
   };
 
-  // Lưu sản phẩm
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
@@ -236,7 +262,7 @@ export default function ProductsPage() {
         const err = await res.json();
         alert(err.error || 'Lỗi khi lưu sản phẩm');
       }
-    } catch (err) {
+    } catch {
       alert('Lỗi kết nối máy chủ');
     }
   };
@@ -266,6 +292,7 @@ export default function ProductsPage() {
           name_zh: row['Tên Tiếng Trung (中文名称)'] || row['NameZH'] || row['Tên Tiếng Trung'] || '',
           specification: row['Quy Cách (规格型号)'] || row['Specification'] || row['Quy Cách'] || '',
           category: row['Danh Mục (Category)'] || row['Category'] || row['Danh Mục'] || '',
+          supplier_name: row['Nhà Cung Cấp (Supplier)'] || row['Supplier'] || row['Nhà Cung Cấp'] || '',
           unit: row['ĐVT (单位)'] || row['Unit'] || row['ĐVT'] || 'Cái',
           cost_price: Number(String(row['Giá Vốn (成本价)'] || row['CostPrice'] || row['Giá Vốn'] || 0).replace(/,/g, '')),
           sell_price: Number(String(row['Giá Bán (销售价)'] || row['SellPrice'] || row['Giá Bán'] || 0).replace(/,/g, '')),
@@ -293,7 +320,7 @@ export default function ProductsPage() {
         const err = await res.json();
         alert('Lỗi khi nhập Excel: ' + (err.error || ''));
       }
-    } catch (error) {
+    } catch {
       alert('File Excel không hợp lệ!');
     } finally {
       setImportingExcel(false);
@@ -308,6 +335,7 @@ export default function ProductsPage() {
       'Tên Tiếng Trung (中文名称)': p.name_zh || '',
       'Quy Cách (规格型号)': p.specification || '',
       'Danh Mục (Category)': p.category || '',
+      'Nhà Cung Cấp (Supplier)': p.supplier_name || '',
       'ĐVT (单位)': p.unit || 'Cái',
       'Giá Vốn (成本价)': Number(p.cost_price || 0),
       'Giá Bán (销售价)': Number(p.sell_price || 0),
@@ -326,7 +354,8 @@ export default function ProductsPage() {
       p.name?.toLowerCase().includes(search.toLowerCase()) ||
       p.name_zh?.toLowerCase().includes(search.toLowerCase()) ||
       p.specification?.toLowerCase().includes(search.toLowerCase()) ||
-      p.category?.toLowerCase().includes(search.toLowerCase());
+      p.category?.toLowerCase().includes(search.toLowerCase()) ||
+      p.supplier_name?.toLowerCase().includes(search.toLowerCase());
 
     const matchesCategory =
       selectedCategory === 'ALL' ||
@@ -336,8 +365,10 @@ export default function ProductsPage() {
     return matchesSearch && matchesCategory;
   });
 
+  const colSpanCount = showSupplierCol ? 11 : 10;
+
   return (
-    <div style={{ maxWidth: '1440px', margin: '0 auto', padding: '24px', fontFamily: 'Segoe UI, Arial, sans-serif' }}>
+    <div style={{ maxWidth: '1480px', margin: '0 auto', padding: '24px', fontFamily: 'Segoe UI, Arial, sans-serif' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
         <h1 style={{ fontSize: '24px', fontWeight: 700, color: '#111827', margin: 0 }}>
           Quản lý Danh mục Hàng hoá
@@ -376,6 +407,25 @@ export default function ProductsPage() {
             >
               📤 Xuất File Excel Mẫu
             </button>
+
+            {/* Nút bật/tắt hiển thị cột Nhà cung cấp ở bảng danh mục lớn */}
+            <button
+              type="button"
+              onClick={() => setShowSupplierCol((prev) => !prev)}
+              style={{
+                backgroundColor: showSupplierCol ? '#fef3c7' : '#f8fafc',
+                color: showSupplierCol ? '#92400e' : '#475569',
+                border: showSupplierCol ? '1px solid #f59e0b' : '1px solid #cbd5e1',
+                padding: '10px 14px',
+                borderRadius: '6px',
+                fontWeight: 600,
+                cursor: 'pointer',
+                fontSize: '13px',
+              }}
+              title="Ẩn/hiện cột Nhà cung cấp trên bảng danh mục tổng"
+            >
+              {showSupplierCol ? '🙈 Ẩn cột NCC' : '👁️ Hiện cột NCC'}
+            </button>
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', alignItems: 'center' }}>
@@ -395,10 +445,10 @@ export default function ProductsPage() {
 
             <input
               type="text"
-              placeholder="Tìm SKU, Tên Việt, Tên Trung, Quy cách..."
+              placeholder="Tìm SKU, Tên, Quy cách, NCC..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              style={{ width: '300px', padding: '9px 14px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px', outline: 'none' }}
+              style={{ width: '280px', padding: '9px 14px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px', outline: 'none' }}
             />
           </div>
         </div>
@@ -411,6 +461,7 @@ export default function ProductsPage() {
                 <th style={{ padding: '12px' }}>SKU</th>
                 <th style={{ padding: '12px' }}>Tên Hàng Hoá</th>
                 <th style={{ padding: '12px' }}>Danh Mục</th>
+                {showSupplierCol && <th style={{ padding: '12px' }}>Nhà Cung Cấp</th>}
                 <th style={{ padding: '12px' }}>Tên Tiếng Trung</th>
                 <th style={{ padding: '12px' }}>Quy Cách</th>
                 <th style={{ padding: '12px' }}>ĐVT</th>
@@ -423,7 +474,7 @@ export default function ProductsPage() {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={10} style={{ padding: '24px', textAlign: 'center', color: '#64748b' }}>Đang tải dữ liệu...</td>
+                  <td colSpan={colSpanCount} style={{ padding: '24px', textAlign: 'center', color: '#64748b' }}>Đang tải dữ liệu...</td>
                 </tr>
               ) : filteredProducts.length > 0 ? (
                 filteredProducts.map((p) => {
@@ -453,7 +504,7 @@ export default function ProductsPage() {
                             <Link
                               href={`/products/${p.id}/detail`}
                               style={{ fontWeight: 600, color: '#0d56a6', textDecoration: 'none' }}
-                              title="Xem chi tiết sản phẩm"
+                              title="Xem chi tiết sản phẩm & nhà cung cấp"
                             >
                               {p.name}
                             </Link>
@@ -488,6 +539,12 @@ export default function ProductsPage() {
                         )}
                       </td>
 
+                      {showSupplierCol && (
+                        <td style={{ padding: '12px', color: '#92400e', fontWeight: 500 }}>
+                          {p.supplier_name || <span style={{ color: '#94a3b8', fontWeight: 400 }}>-</span>}
+                        </td>
+                      )}
+
                       <td style={{ padding: '12px', color: '#0d56a6', fontWeight: 500 }}>{p.name_zh || '-'}</td>
                       <td style={{ padding: '12px', color: '#475569' }}>{p.specification || '-'}</td>
                       <td style={{ padding: '12px', color: '#64748b' }}>{p.unit || 'Cái'}</td>
@@ -521,7 +578,7 @@ export default function ProductsPage() {
                 })
               ) : (
                 <tr>
-                  <td colSpan={10} style={{ padding: '24px', textAlign: 'center', color: '#94a3b8' }}>Không tìm thấy sản phẩm nào.</td>
+                  <td colSpan={colSpanCount} style={{ padding: '24px', textAlign: 'center', color: '#94a3b8' }}>Không tìm thấy sản phẩm nào.</td>
                 </tr>
               )}
             </tbody>
@@ -529,7 +586,7 @@ export default function ProductsPage() {
         </div>
       </div>
 
-      {/* MODAL THÊM / SỬA SẢN PHẨM & QUẢN LÝ LINK ẢNH R2 (TỐI ĐA 8 ẢNH) */}
+      {/* MODAL THÊM / SỬA SẢN PHẨM */}
       {isModalOpen && (
         <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '16px' }}>
           <div style={{ backgroundColor: '#ffffff', width: '100%', maxWidth: '720px', borderRadius: '10px', padding: '24px', boxShadow: '0 10px 25px rgba(0,0,0,0.2)', maxHeight: '92vh', overflowY: 'auto' }}>
@@ -564,6 +621,38 @@ export default function ProductsPage() {
               </div>
 
               <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Danh Mục (Phân loại)</label>
+                <input
+                  list="category-suggestions"
+                  value={formData.category}
+                  onChange={(e) => setFormData({ ...formData, category: e.target.value })}
+                  placeholder="Chọn hoặc nhập phân loại..."
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
+                />
+                <datalist id="category-suggestions">
+                  {categories.map((cat) => (
+                    <option key={cat} value={cat} />
+                  ))}
+                </datalist>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Nhà Cung Cấp (Supplier)</label>
+                <input
+                  list="supplier-suggestions"
+                  value={formData.supplier_name}
+                  onChange={(e) => setFormData({ ...formData, supplier_name: e.target.value })}
+                  placeholder="Chọn hoặc nhập tên nhà cung cấp..."
+                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
+                />
+                <datalist id="supplier-suggestions">
+                  {allSupplierSuggestions.map((sup) => (
+                    <option key={sup} value={sup} />
+                  ))}
+                </datalist>
+              </div>
+
+              <div>
                 <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Giá Vốn (VNĐ)</label>
                 <input type="number" value={formData.cost_price} onChange={(e) => setFormData({ ...formData, cost_price: Number(e.target.value) })} style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }} />
               </div>
@@ -573,25 +662,9 @@ export default function ProductsPage() {
                 <input type="number" value={formData.sell_price} onChange={(e) => setFormData({ ...formData, sell_price: Number(e.target.value) })} style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }} />
               </div>
 
-              <div>
+              <div style={{ gridColumn: 'span 2' }}>
                 <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Tồn Kho</label>
                 <input type="number" value={formData.stock_quantity} onChange={(e) => setFormData({ ...formData, stock_quantity: Number(e.target.value) })} style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }} />
-              </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Danh Mục</label>
-                <input
-                  list="category-suggestions"
-                  value={formData.category}
-                  onChange={(e) => setFormData({ ...formData, category: e.target.value })}
-                  placeholder="Chọn hoặc nhập danh mục mới..."
-                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
-                />
-                <datalist id="category-suggestions">
-                  {categories.map((cat) => (
-                    <option key={cat} value={cat} />
-                  ))}
-                </datalist>
               </div>
 
               {/* KHU VỰC QUẢN LÝ ẢNH & LINK R2 (TỐI ĐA 8 ẢNH) */}
@@ -608,7 +681,6 @@ export default function ProductsPage() {
                   )}
                 </div>
 
-                {/* Ô dán thêm link ảnh R2 thủ công */}
                 {formData.images.length < 8 && (
                   <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
                     <input
@@ -628,7 +700,6 @@ export default function ProductsPage() {
                   </div>
                 )}
 
-                {/* Danh sách từng ảnh + Link R2 rõ ràng */}
                 {formData.images.length === 0 ? (
                   <div style={{ fontSize: '12px', color: '#94a3b8', textAlign: 'center', padding: '12px 0' }}>
                     Chưa có ảnh nào. Hãy tải ảnh lên R2 hoặc dán link ảnh (tối đa 8 ảnh).
