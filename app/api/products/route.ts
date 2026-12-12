@@ -53,6 +53,7 @@ function detectIndustryGroup(sku?: string, category?: string): IndustryGroup | u
 function isSkuMatchingPrefix(sku: string, prefix: string): boolean {
   const s = sku.trim().toUpperCase();
   const p = prefix.trim().toUpperCase();
+  if (p === 'OP') return s.length > 0; // Nhóm 10: cho phép tự chọn tiền tố bất kỳ
   return s.startsWith(`${p}-`) || s.startsWith(`JMT-${p}-`);
 }
 
@@ -362,7 +363,6 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: 'Không tìm thấy sản phẩm cần cập nhật' }, { status: 404 });
       }
 
-      // Kiểm tra nếu đổi sang mã SKU mới thì mã SKU mới chưa bị sản phẩm khác sử dụng
       const dupRes = await client.query(
         `SELECT id, sku FROM products WHERE UPPER(TRIM(sku)) = $1 AND id <> $2 LIMIT 1`,
         [check.normalizedSku, id]
@@ -406,7 +406,6 @@ export async function POST(req: Request) {
 
       return NextResponse.json({ message: 'Cập nhật thành công', sku: check.normalizedSku });
     } else {
-      // Kiểm tra trùng mã SKU mới khi thêm sản phẩm
       const dupRes = await client.query(
         `SELECT id, sku FROM products WHERE UPPER(TRIM(sku)) = $1 LIMIT 1`,
         [check.normalizedSku]

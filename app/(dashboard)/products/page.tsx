@@ -41,7 +41,6 @@ const INDUSTRY_GROUPS: IndustryGroup[] = [
   { code: '10', name: 'Theo đơn đặt hàng', prefix: 'OP', label: '10. Theo đơn đặt hàng', defaultUnit: 'Đơn' },
 ];
 
-// Nhận diện nhóm ngành từ category hoặc mã SKU (hỗ trợ EL-001 và JMT-EL-001)
 function detectGroup(p: Partial<Product>): IndustryGroup | undefined {
   const cat = (p.category || '').trim().toLowerCase();
   if (cat) {
@@ -67,11 +66,12 @@ function detectGroup(p: Partial<Product>): IndustryGroup | undefined {
 function isSkuValidForGroup(sku: string, prefix: string): boolean {
   const clean = sku.trim().toUpperCase();
   const p = prefix.toUpperCase();
+  if (p === 'OP') return clean.length > 0; // Nhóm 10: tự chọn tiền tố
   return clean.startsWith(`${p}-`) || clean.startsWith(`JMT-${p}-`);
 }
 
 function generateNextSku(prefix: string, allProducts: Product[]): string {
-  const p = prefix.toUpperCase();
+  const p = (prefix || 'OP').toUpperCase().replace(/[^A-Z0-9]/g, '') || 'OP';
   const regex = new RegExp(`^(?:JMT-)?${p}-(?:[A-Z0-9]+-)?(\\d+)$`, 'i');
   let maxNum = 0;
 
@@ -104,12 +104,13 @@ export default function ProductsPage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [supplierOptions, setSupplierOptions] = useState<string[]>([]);
   const [search, setSearch] = useState('');
-  const [selectedPrefix, setSelectedPrefix] = useState<string>('ALL'); // ALL | EL | TS | AT | AW | MO | PW | TT | EC | IC | OP | UNCATEGORIZED
+  const [selectedPrefix, setSelectedPrefix] = useState<string>('ALL');
   const [showSupplierCol, setShowSupplierCol] = useState(false);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [formData, setFormData] = useState<Product>(initialForm);
   const [selectedFormPrefix, setSelectedFormPrefix] = useState<string>('EL');
+  const [customOpPrefix, setCustomOpPrefix] = useState<string>('OP');
   const [manualImageUrl, setManualImageUrl] = useState('');
   const [newlyUploadedUrls, setNewlyUploadedUrls] = useState<string[]>([]);
   const [uploadingImage, setUploadingImage] = useState(false);
@@ -118,7 +119,7 @@ export default function ProductsPage() {
   const fetchProducts = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/products');
+      const res = await fetch('/api/products', { cache: 'no-store' });
       const data = await res.json();
       if (Array.isArray(data)) {
         setProducts(
@@ -143,13 +144,13 @@ export default function ProductsPage() {
 
   const fetchSuppliers = async () => {
     try {
-      const res = await fetch('/api/suppliers');
+      const res = await fetch('/api/suppliers', { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
       const list = Array.isArray(data) ? data : data.suppliers || [];
       const names: string[] = list
         .map((s: any) => String(s.name || s.company_name || '').trim())
-        .filter(Boolean);
+        .filter((n: string): n is string => Boolean(n));
       setSupplierOptions(Array.from(new Set(names)));
     } catch {
       // Bỏ qua nếu chưa có dữ liệu suppliers
@@ -161,7 +162,6 @@ export default function ProductsPage() {
     fetchSuppliers();
   }, []);
 
-  // Đếm số lượng sản phẩm theo 10 nhóm chuẩn
   const groupCounts = useMemo(() => {
     const counts: Record<string, number> = {
       ALL: products.length,
@@ -196,6 +196,7 @@ export default function ProductsPage() {
     const defaultGrp =
       INDUSTRY_GROUPS.find((g) => g.prefix === selectedPrefix) || INDUSTRY_GROUPS[0];
     setSelectedFormPrefix(defaultGrp.prefix);
+    setCustomOpPrefix('OP');
     setFormData({
       ...initialForm,
       sku: generateNextSku(defaultGrp.prefix, products),
@@ -216,6 +217,12 @@ export default function ProductsPage() {
         : [];
     const detected = detectGroup(p) || INDUSTRY_GROUPS[0];
     setSelectedFormPrefix(detected.prefix);
+    if (detected.prefix === 'OP') {
+      const firstPart = (p.sku || '').split('-')[0]?.toUpperCase() || 'OP';
+      setCustomOpPrefix(firstPart);
+    } else {
+      setCustomOpPrefix('OP');
+    }
     setFormData({
       ...p,
       category: p.category || detected.label,
@@ -233,13 +240,14 @@ export default function ProductsPage() {
     const grp = INDUSTRY_GROUPS.find((g) => g.prefix === newPrefix);
     if (!grp) return;
 
+    const prefixToUse = grp.prefix === 'OP' ? (customOpPrefix.trim() || 'OP') : grp.prefix;
     setFormData((prev) => {
       const shouldUpdateSku = !prev.id || !isSkuValidForGroup(prev.sku, grp.prefix);
       return {
         ...prev,
         category: grp.label,
         unit: !prev.id ? grp.defaultUnit : prev.unit,
-        sku: shouldUpdateSku ? generateNextSku(grp.prefix, products) : prev.sku,
+        sku: shouldUpdateSku ? generateNextSku(prefixToUse, products) : prev.sku,
       };
     });
   };
@@ -366,7 +374,7 @@ export default function ProductsPage() {
       const payload = {
         ...formData,
         sku: cleanSku,
-        category: formData.category.trim() || activeGroup.label,
+        category: activeGroup.label,
         image_url: formData.images[0] || '',
         images: formData.images.slice(0, 8),
       };
@@ -565,7 +573,7 @@ export default function ProductsPage() {
               <option value="ALL">📂 Tất cả 10 nhóm ngành ({groupCounts.ALL})</option>
               {INDUSTRY_GROUPS.map((g) => (
                 <option key={g.prefix} value={g.prefix}>
-                  {g.label} [{g.prefix}] ({groupCounts[g.prefix] || 0})
+                  {g.label} [{g.prefix === 'OP' ? 'Tự chọn' : g.prefix}] ({groupCounts[g.prefix] || 0})
                 </option>
               ))}
               {groupCounts.UNCATEGORIZED > 0 && (
@@ -633,7 +641,7 @@ export default function ProductsPage() {
                     fontWeight: 800,
                   }}
                 >
-                  {g.prefix}
+                  {g.prefix === 'OP' ? 'TỰ CHỌN' : g.prefix}
                 </span>
                 <span>{g.code}. {g.name}</span>
                 <span style={{ opacity: 0.85 }}>({groupCounts[g.prefix] || 0})</span>
@@ -743,7 +751,7 @@ export default function ProductsPage() {
                               whiteSpace: 'nowrap',
                             }}
                           >
-                            <strong style={{ fontSize: '11px', color: '#0d56a6' }}>[{grp.prefix}]</strong>
+                            <strong style={{ fontSize: '11px', color: '#0d56a6' }}>[{grp.prefix === 'OP' ? 'Tự chọn' : grp.prefix}]</strong>
                             <span>{grp.label}</span>
                           </span>
                         ) : p.category ? (
@@ -835,12 +843,11 @@ export default function ProductsPage() {
                   border: '1px solid #bfdbfe',
                 }}
               >
-                SKU chuẩn nhóm: {activeModalGroup.prefix}
+                {activeModalGroup.prefix === 'OP' ? 'Nhóm 10: Tự chọn tiền tố' : `SKU chuẩn nhóm: ${activeModalGroup.prefix}`}
               </span>
             </div>
 
             <form onSubmit={handleSubmit} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
-              {/* CHỌN 1 TRONG 10 NHÓM NGÀNH */}
               <div style={{ gridColumn: 'span 2' }}>
                 <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>
                   Nhóm Ngành Hàng Hoá (10 nhóm chuẩn) *
@@ -861,13 +868,32 @@ export default function ProductsPage() {
                 >
                   {INDUSTRY_GROUPS.map((g) => (
                     <option key={g.prefix} value={g.prefix}>
-                      {g.label} — Tiền tố SKU chuẩn: {g.prefix}
+                      {g.prefix === 'OP'
+                        ? `${g.label} — Tiền tố SKU: Tự chọn`
+                        : `${g.label} — Tiền tố SKU chuẩn: ${g.prefix}`}
                     </option>
                   ))}
                 </select>
               </div>
 
-              {/* MÃ SKU + NÚT TỰ SINH */}
+              {selectedFormPrefix === 'OP' && (
+                <div style={{ gridColumn: 'span 2' }}>
+                  <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#0d56a6' }}>
+                    Tiền tố SKU tự chọn (Nhóm 10 — VD: OP, KH, DA, VIP...)
+                  </label>
+                  <input
+                    value={customOpPrefix}
+                    onChange={(e) => {
+                      const val = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+                      setCustomOpPrefix(val);
+                    }}
+                    placeholder="VD: KH, DA, VIP..."
+                    maxLength={10}
+                    style={{ width: '100%', padding: '8px 10px', border: '1px solid #93c5fd', borderRadius: '6px', fontWeight: 700, textTransform: 'uppercase' }}
+                  />
+                </div>
+              )}
+
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
                   <label style={{ fontSize: '13px', fontWeight: 600 }}>Mã SKU *</label>
@@ -878,7 +904,11 @@ export default function ProductsPage() {
                       color: isModalSkuValid ? '#15803d' : '#dc2626',
                     }}
                   >
-                    {isModalSkuValid ? `✓ Đúng tiền tố ${activeModalGroup.prefix}` : `⚠ Cần tiền tố ${activeModalGroup.prefix}-`}
+                    {activeModalGroup.prefix === 'OP'
+                      ? '✓ Tự chọn tiền tố (Nhóm 10)'
+                      : isModalSkuValid
+                      ? `✓ Đúng tiền tố ${activeModalGroup.prefix}`
+                      : `⚠ Cần tiền tố ${activeModalGroup.prefix}-`}
                   </span>
                 </div>
                 <div style={{ display: 'flex', gap: '6px' }}>
@@ -886,7 +916,11 @@ export default function ProductsPage() {
                     required
                     value={formData.sku}
                     onChange={(e) => setFormData({ ...formData, sku: e.target.value.toUpperCase() })}
-                    placeholder={`VD: ${activeModalGroup.prefix}-0001`}
+                    placeholder={
+                      activeModalGroup.prefix === 'OP'
+                        ? `VD: ${customOpPrefix || 'OP'}-0001`
+                        : `VD: ${activeModalGroup.prefix}-0001`
+                    }
                     style={{
                       flex: 1,
                       padding: '8px 10px',
@@ -898,12 +932,16 @@ export default function ProductsPage() {
                   />
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      const prefixToUse =
+                        activeModalGroup.prefix === 'OP'
+                          ? (customOpPrefix.trim() || 'OP')
+                          : activeModalGroup.prefix;
                       setFormData((prev) => ({
                         ...prev,
-                        sku: generateNextSku(activeModalGroup.prefix, products),
-                      }))
-                    }
+                        sku: generateNextSku(prefixToUse, products),
+                      }));
+                    }}
                     style={{
                       padding: '0 10px',
                       fontSize: '12px',
@@ -945,7 +983,7 @@ export default function ProductsPage() {
               <div>
                 <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Tên Danh Mục Lưu DB</label>
                 <input
-                  value={formData.category}
+                  value={activeModalGroup.label}
                   readOnly
                   style={{ width: '100%', padding: '8px 10px', border: '1px solid #e2e8f0', borderRadius: '6px', backgroundColor: '#f8fafc', color: '#475569' }}
                 />
