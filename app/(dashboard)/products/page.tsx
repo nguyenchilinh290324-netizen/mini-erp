@@ -1,140 +1,178 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import * as XLSX from 'xlsx';
+import { useParams, useRouter } from 'next/navigation';
 
-interface Product {
-  id?: number;
+interface ProductDetail {
+  id: number;
   sku: string;
   name: string;
-  name_zh: string;
-  specification: string;
-  category: string;
-  supplier_name: string;
-  unit: string;
-  cost_price: number;
-  sell_price: number;
-  stock_quantity: number;
-  image_url: string;
-  images: string[];
+  name_zh?: string;
+  specification?: string;
+  category?: string;
+  supplier_name?: string;
+  unit?: string;
+  cost_price?: number;
+  sell_price?: number;
+  stock_quantity?: number;
+  image_url?: string;
+  images?: string[];
 }
 
-const initialForm: Product = {
-  sku: '',
-  name: '',
-  name_zh: '',
-  specification: '',
-  category: '',
-  supplier_name: '',
-  unit: 'Cái',
-  cost_price: 0,
-  sell_price: 0,
-  stock_quantity: 0,
-  image_url: '',
-  images: [],
-};
+interface IndustryGroup {
+  code: string;
+  name: string;
+  prefix: 'EL' | 'TS' | 'AT' | 'AW' | 'MO' | 'PW' | 'TT' | 'EC' | 'IC' | 'OP';
+  label: string;
+  defaultUnit: string;
+}
 
-export default function ProductsPage() {
-  const [products, setProducts] = useState<Product[]>([]);
+const INDUSTRY_GROUPS: IndustryGroup[] = [
+  { code: '01', name: 'Điện công nghiệp', prefix: 'EL', label: '01. Điện công nghiệp', defaultUnit: 'Cái' },
+  { code: '02', name: 'Công cụ và thiết bị', prefix: 'TS', label: '02. Công cụ và thiết bị', defaultUnit: 'Bộ' },
+  { code: '03', name: 'Tự động hoá', prefix: 'AT', label: '03. Tự động hoá', defaultUnit: 'Bộ' },
+  { code: '04', name: 'Khí nén và thuỷ lực', prefix: 'AW', label: '04. Khí nén và thuỷ lực', defaultUnit: 'Cái' },
+  { code: '05', name: 'Vật tư tiêu hao', prefix: 'MO', label: '05. Vật tư tiêu hao', defaultUnit: 'Cuộn' },
+  { code: '06', name: 'Bảo hộ lao động', prefix: 'PW', label: '06. Bảo hộ lao động', defaultUnit: 'Đôi' },
+  { code: '07', name: 'Dụng cụ và thiết bị thử nghiệm', prefix: 'TT', label: '07. Dụng cụ và thiết bị thử nghiệm', defaultUnit: 'Cái' },
+  { code: '08', name: 'Linh kiện điện tử và công nghiệp', prefix: 'EC', label: '08. Linh kiện điện tử và công nghiệp', defaultUnit: 'Cái' },
+  { code: '09', name: 'Hoá chất công nghiệp và bôi trơn', prefix: 'IC', label: '09. Hoá chất công nghiệp và bôi trơn', defaultUnit: 'Chai' },
+  { code: '10', name: 'Theo đơn đặt hàng', prefix: 'OP', label: '10. Theo đơn đặt hàng', defaultUnit: 'Đơn' },
+];
+
+function detectGroup(p: Partial<ProductDetail>): IndustryGroup | undefined {
+  const cat = (p.category || '').trim().toLowerCase();
+  if (cat) {
+    const byCat = INDUSTRY_GROUPS.find(
+      (g) =>
+        cat === g.label.toLowerCase() ||
+        cat === g.name.toLowerCase() ||
+        cat.startsWith(`${g.code}.`) ||
+        cat.includes(g.name.toLowerCase())
+    );
+    if (byCat) return byCat;
+  }
+
+  const sku = (p.sku || '').trim().toUpperCase();
+  if (sku) {
+    const parts = sku.split('-');
+    const candidate = parts[0] === 'JMT' ? parts[1] : parts[0];
+    return INDUSTRY_GROUPS.find((g) => g.prefix === candidate);
+  }
+  return undefined;
+}
+
+function isSkuValidForGroup(sku: string, prefix: string): boolean {
+  const clean = sku.trim().toUpperCase();
+  const p = prefix.toUpperCase();
+  return clean.startsWith(`${p}-`) || clean.startsWith(`JMT-${p}-`);
+}
+
+export default function ProductDetailPage() {
+  const params = useParams<{ id: string }>();
+  const router = useRouter();
+  const productId = params?.id;
+
+  const [product, setProduct] = useState<ProductDetail | null>(null);
   const [supplierOptions, setSupplierOptions] = useState<string[]>([]);
-  const [search, setSearch] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState('ALL');
-  const [showSupplierCol, setShowSupplierCol] = useState(false); // Mặc định ẩn cột NCC ở danh mục lớn
   const [loading, setLoading] = useState(true);
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [formData, setFormData] = useState<Product>(initialForm);
+  const [activeImgIndex, setActiveImgIndex] = useState(0);
+  const [zoomed, setZoomed] = useState(false);
+
+  // State sửa nhanh
+  const [isEditing, setIsEditing] = useState(false);
+  const [editPrefix, setEditPrefix] = useState<string>('EL');
+  const [editForm, setEditForm] = useState<ProductDetail | null>(null);
   const [manualImageUrl, setManualImageUrl] = useState('');
   const [newlyUploadedUrls, setNewlyUploadedUrls] = useState<string[]>([]);
   const [uploadingImage, setUploadingImage] = useState(false);
-  const [importingExcel, setImportingExcel] = useState(false);
+  const [saving, setSaving] = useState(false);
 
-  const fetchProducts = async () => {
+  const loadProduct = async () => {
+    if (!productId) return;
     setLoading(true);
     try {
       const res = await fetch('/api/products');
       const data = await res.json();
-      if (Array.isArray(data)) {
-        setProducts(
-          data.map((p: any) => ({
-            ...p,
-            supplier_name: p.supplier_name || '',
-            images:
-              Array.isArray(p.images) && p.images.length > 0
-                ? p.images
-                : p.image_url
-                ? [p.image_url]
-                : [],
-          }))
-        );
+      const list = Array.isArray(data) ? data : data.products || [];
+      const found = list.find((item: any) => String(item.id) === String(productId));
+
+      if (found) {
+        const imgs: string[] =
+          Array.isArray(found.images) && found.images.length > 0
+            ? found.images.slice(0, 8)
+            : found.image_url
+            ? [found.image_url]
+            : [];
+        const grp = detectGroup(found);
+        const normalized: ProductDetail = {
+          ...found,
+          category: found.category || grp?.label || '',
+          supplier_name: found.supplier_name || '',
+          images: imgs,
+          image_url: imgs[0] || found.image_url || '',
+        };
+        setProduct(normalized);
+        setEditPrefix(grp?.prefix || 'EL');
+        setActiveImgIndex(0);
+      } else {
+        setProduct(null);
       }
     } catch (err) {
-      console.error('Lỗi tải sản phẩm:', err);
+      console.error('Lỗi tải chi tiết sản phẩm:', err);
     } finally {
       setLoading(false);
     }
   };
 
-  // Tải thêm danh sách NCC từ module /api/suppliers (nếu có) để gợi ý khi nhập
-  const fetchSuppliers = async () => {
+  const loadSuppliers = async () => {
     try {
       const res = await fetch('/api/suppliers');
       if (!res.ok) return;
       const data = await res.json();
       const list = Array.isArray(data) ? data : data.suppliers || [];
-      const names = list
+      const names: string[] = list
         .map((s: any) => String(s.name || s.company_name || '').trim())
-        .filter(Boolean);
+        .filter((n: string): n is string => Boolean(n));
       setSupplierOptions(Array.from(new Set(names)));
     } catch {
-      // Bỏ qua nếu chưa có dữ liệu suppliers
+      // Bỏ qua nếu chưa có module suppliers
     }
   };
 
   useEffect(() => {
-    fetchProducts();
-    fetchSuppliers();
-  }, []);
+    loadProduct();
+    loadSuppliers();
+  }, [productId]);
 
-  const categories = useMemo(() => {
-    const set = new Set<string>();
-    products.forEach((p) => {
-      if (p.category && p.category.trim() !== '') {
-        set.add(p.category.trim());
-      }
-    });
-    return Array.from(set).sort();
-  }, [products]);
+  const galleryImages = useMemo(() => {
+    if (!product) return [];
+    if (product.images && product.images.length > 0) return product.images.slice(0, 8);
+    return product.image_url ? [product.image_url] : [];
+  }, [product]);
 
-  const allSupplierSuggestions = useMemo(() => {
-    const set = new Set<string>(supplierOptions);
-    products.forEach((p) => {
-      if (p.supplier_name && p.supplier_name.trim() !== '') {
-        set.add(p.supplier_name.trim());
-      }
-    });
-    return Array.from(set).sort();
-  }, [products, supplierOptions]);
+  const detectedGroup = useMemo(() => {
+    if (!product) return undefined;
+    return detectGroup(product);
+  }, [product]);
 
-  const handleOpenEdit = (p: Product) => {
-    const existingImages =
-      Array.isArray(p.images) && p.images.length > 0
-        ? p.images
-        : p.image_url
-        ? [p.image_url]
-        : [];
-    setFormData({
-      ...p,
-      supplier_name: p.supplier_name || '',
-      images: existingImages.slice(0, 8),
-      image_url: existingImages[0] || p.image_url || '',
+  const startEditing = () => {
+    if (!product) return;
+    const grp = detectGroup(product) || INDUSTRY_GROUPS[0];
+    setEditPrefix(grp.prefix);
+    setEditForm({
+      ...product,
+      category: product.category || grp.label,
+      images: [...galleryImages],
+      image_url: galleryImages[0] || '',
     });
     setManualImageUrl('');
     setNewlyUploadedUrls([]);
-    setIsModalOpen(true);
+    setIsEditing(true);
   };
 
-  const handleCloseModal = async () => {
+  const cancelEditing = async () => {
     if (newlyUploadedUrls.length > 0) {
       await Promise.all(
         newlyUploadedUrls.map((url) =>
@@ -143,49 +181,57 @@ export default function ProductsPage() {
       );
     }
     setNewlyUploadedUrls([]);
-    setIsModalOpen(false);
+    setEditForm(null);
+    setIsEditing(false);
   };
 
-  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleEditGroupChange = (newPrefix: string) => {
+    setEditPrefix(newPrefix);
+    const grp = INDUSTRY_GROUPS.find((g) => g.prefix === newPrefix);
+    if (!grp || !editForm) return;
+
+    setEditForm({
+      ...editForm,
+      category: grp.label,
+    });
+  };
+
+  const handleUploadImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!editForm) return;
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
 
-    const remainingSlots = 8 - formData.images.length;
-    if (remainingSlots <= 0) {
-      alert('Đã đạt tối đa 8 ảnh cho sản phẩm này!');
+    const currentImgs = editForm.images || [];
+    const remaining = 8 - currentImgs.length;
+    if (remaining <= 0) {
+      alert('Tối đa 8 ảnh cho mỗi sản phẩm.');
       return;
     }
 
-    const filesToUpload = files.slice(0, remainingSlots);
     setUploadingImage(true);
-
     try {
-      const uploadedUrls: string[] = [];
-      for (const file of filesToUpload) {
-        const form = new FormData();
-        form.append('file', file);
-        const res = await fetch('/api/upload', { method: 'POST', body: form });
+      const uploaded: string[] = [];
+      for (const file of files.slice(0, remaining)) {
+        const fd = new FormData();
+        fd.append('file', file);
+        const res = await fetch('/api/upload', { method: 'POST', body: fd });
         const data = await res.json();
         if (res.ok && data.url) {
-          uploadedUrls.push(data.url);
+          uploaded.push(data.url);
         } else {
-          alert(data.message || data.error || `Lỗi tải ảnh ${file.name} lên R2`);
+          alert(data.error || `Không thể tải ảnh ${file.name}`);
         }
       }
 
-      if (uploadedUrls.length > 0) {
-        setNewlyUploadedUrls((prev) => [...prev, ...uploadedUrls]);
-        setFormData((prev) => {
-          const nextImages = [...prev.images, ...uploadedUrls].slice(0, 8);
-          return {
-            ...prev,
-            images: nextImages,
-            image_url: nextImages[0] || '',
-          };
+      if (uploaded.length > 0) {
+        setNewlyUploadedUrls((prev) => [...prev, ...uploaded]);
+        const nextImgs = [...currentImgs, ...uploaded].slice(0, 8);
+        setEditForm({
+          ...editForm,
+          images: nextImgs,
+          image_url: nextImgs[0] || '',
         });
       }
-    } catch {
-      alert('Không thể kết nối API upload R2');
     } finally {
       setUploadingImage(false);
       e.target.value = '';
@@ -193,598 +239,518 @@ export default function ProductsPage() {
   };
 
   const handleAddManualUrl = () => {
-    const url = manualImageUrl.trim();
-    if (!url) return;
-    if (formData.images.length >= 8) {
-      alert('Đã đạt tối đa 8 ảnh!');
+    if (!editForm || !manualImageUrl.trim()) return;
+    const currentImgs = editForm.images || [];
+    if (currentImgs.length >= 8) {
+      alert('Tối đa 8 ảnh cho mỗi sản phẩm.');
       return;
     }
-    setFormData((prev) => {
-      const nextImages = Array.from(new Set([...prev.images, url])).slice(0, 8);
-      return {
-        ...prev,
-        images: nextImages,
-        image_url: nextImages[0] || '',
-      };
+    const nextImgs = Array.from(new Set([...currentImgs, manualImageUrl.trim()])).slice(0, 8);
+    setEditForm({
+      ...editForm,
+      images: nextImgs,
+      image_url: nextImgs[0] || '',
     });
     setManualImageUrl('');
   };
 
-  const handleRemoveImage = async (index: number) => {
-    const targetUrl = formData.images[index];
+  const handleRemoveImage = async (idx: number) => {
+    if (!editForm) return;
+    const currentImgs = editForm.images || [];
+    const targetUrl = currentImgs[idx];
     if (targetUrl && newlyUploadedUrls.includes(targetUrl)) {
       await fetch(`/api/upload?url=${encodeURIComponent(targetUrl)}`, { method: 'DELETE' }).catch(() => {});
       setNewlyUploadedUrls((prev) => prev.filter((u) => u !== targetUrl));
     }
-
-    setFormData((prev) => {
-      const nextImages = prev.images.filter((_, i) => i !== index);
-      return {
-        ...prev,
-        images: nextImages,
-        image_url: nextImages[0] || '',
-      };
+    const nextImgs = currentImgs.filter((_, i) => i !== idx);
+    setEditForm({
+      ...editForm,
+      images: nextImgs,
+      image_url: nextImgs[0] || '',
     });
   };
 
-  const handleSetMainImage = (index: number) => {
-    if (index === 0) return;
-    setFormData((prev) => {
-      const selected = prev.images[index];
-      const nextImages = [selected, ...prev.images.filter((_, i) => i !== index)];
-      return {
-        ...prev,
-        images: nextImages,
-        image_url: nextImages[0] || '',
-      };
+  const handleSetPrimaryImage = (idx: number) => {
+    if (!editForm || idx === 0) return;
+    const currentImgs = editForm.images || [];
+    const chosen = currentImgs[idx];
+    const nextImgs = [chosen, ...currentImgs.filter((_, i) => i !== idx)];
+    setEditForm({
+      ...editForm,
+      images: nextImgs,
+      image_url: nextImgs[0] || '',
     });
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!editForm) return;
+
+    const grp = INDUSTRY_GROUPS.find((g) => g.prefix === editPrefix) || INDUSTRY_GROUPS[0];
+    const cleanSku = (editForm.sku || '').trim().toUpperCase();
+
+    if (!isSkuValidForGroup(cleanSku, grp.prefix)) {
+      alert(
+        `Mã SKU "${cleanSku}" không khớp nhóm ${grp.label}. Vui lòng dùng tiền tố "${grp.prefix}-" hoặc "JMT-${grp.prefix}-".`
+      );
+      return;
+    }
+
+    setSaving(true);
     try {
+      const imgs = (editForm.images || []).slice(0, 8);
       const payload = {
-        ...formData,
-        image_url: formData.images[0] || '',
-        images: formData.images.slice(0, 8),
+        ...editForm,
+        sku: cleanSku,
+        category: grp.label,
+        image_url: imgs[0] || '',
+        images: imgs,
       };
+
       const res = await fetch('/api/products', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (res.ok) {
-        setNewlyUploadedUrls([]);
-        setIsModalOpen(false);
-        setFormData(initialForm);
-        fetchProducts();
-      } else {
+
+      if (!res.ok) {
         const err = await res.json();
-        alert(err.error || 'Lỗi khi lưu sản phẩm');
-      }
-    } catch {
-      alert('Lỗi kết nối máy chủ');
-    }
-  };
-
-  const handleDelete = async (id?: number) => {
-    if (!id || !confirm('Bạn có chắc chắn muốn xoá sản phẩm này?')) return;
-    await fetch(`/api/products?id=${id}`, { method: 'DELETE' });
-    fetchProducts();
-  };
-
-  const handleExcelImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setImportingExcel(true);
-
-    try {
-      const buffer = await file.arrayBuffer();
-      const workbook = XLSX.read(buffer, { type: 'array' });
-      const sheetName = workbook.SheetNames[0];
-      const sheet = workbook.Sheets[sheetName];
-      const rows: any[] = XLSX.utils.sheet_to_json(sheet, { defval: '' });
-
-      const mappedItems = rows
-        .map((row) => ({
-          sku: row['Mã SKU (SKU)'] || row['SKU'] || row['Mã SKU'] || '',
-          name: row['Tên Hàng Hoá (Name)'] || row['Name'] || row['Tên Hàng Hoá'] || '',
-          name_zh: row['Tên Tiếng Trung (中文名称)'] || row['NameZH'] || row['Tên Tiếng Trung'] || '',
-          specification: row['Quy Cách (规格型号)'] || row['Specification'] || row['Quy Cách'] || '',
-          category: row['Danh Mục (Category)'] || row['Category'] || row['Danh Mục'] || '',
-          supplier_name: row['Nhà Cung Cấp (Supplier)'] || row['Supplier'] || row['Nhà Cung Cấp'] || '',
-          unit: row['ĐVT (单位)'] || row['Unit'] || row['ĐVT'] || 'Cái',
-          cost_price: Number(String(row['Giá Vốn (成本价)'] || row['CostPrice'] || row['Giá Vốn'] || 0).replace(/,/g, '')),
-          sell_price: Number(String(row['Giá Bán (销售价)'] || row['SellPrice'] || row['Giá Bán'] || 0).replace(/,/g, '')),
-          stock_quantity: Number(String(row['Tồn Kho (库存)'] || row['Stock'] || row['Tồn Kho'] || 0).replace(/,/g, '')),
-          image_url: row['Link Ảnh R2 (图片链接 - Tuỳ chọn)'] || row['ImageURL'] || '',
-        }))
-        .filter((item) => item.sku && item.name);
-
-      if (mappedItems.length === 0) {
-        alert('Không tìm thấy dòng dữ liệu hợp lệ! Vui lòng giữ nguyên dòng tiêu đề cột của file Excel mẫu.');
-        setImportingExcel(false);
+        alert(err.error || 'Lỗi lưu sản phẩm');
         return;
       }
 
-      const res = await fetch('/api/products', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items: mappedItems }),
-      });
-
-      if (res.ok) {
-        alert(`Đã nhập thành công ${mappedItems.length} sản phẩm lên Neon DB!`);
-        fetchProducts();
-      } else {
-        const err = await res.json();
-        alert('Lỗi khi nhập Excel: ' + (err.error || ''));
-      }
-    } catch {
-      alert('File Excel không hợp lệ!');
+      setNewlyUploadedUrls([]);
+      setIsEditing(false);
+      setEditForm(null);
+      await loadProduct();
     } finally {
-      setImportingExcel(false);
-      e.target.value = '';
+      setSaving(false);
     }
   };
 
-  const handleExportExcel = () => {
-    const exportRows = products.map((p) => ({
-      'Mã SKU (SKU)': p.sku,
-      'Tên Hàng Hoá (Name)': p.name,
-      'Tên Tiếng Trung (中文名称)': p.name_zh || '',
-      'Quy Cách (规格型号)': p.specification || '',
-      'Danh Mục (Category)': p.category || '',
-      'Nhà Cung Cấp (Supplier)': p.supplier_name || '',
-      'ĐVT (单位)': p.unit || 'Cái',
-      'Giá Vốn (成本价)': Number(p.cost_price || 0),
-      'Giá Bán (销售价)': Number(p.sell_price || 0),
-      'Tồn Kho (库存)': Number(p.stock_quantity || 0),
-      'Link Ảnh R2 (图片链接 - Tuỳ chọn)': (p.images && p.images.length > 0 ? p.images.join(', ') : p.image_url) || '',
-    }));
-    const ws = XLSX.utils.json_to_sheet(exportRows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Danh_Muc_San_Pham');
-    XLSX.writeFile(wb, 'KMD_ERP_Danh_Muc_San_Pham.xlsx');
+  const handleDeleteProduct = async () => {
+    if (!product?.id || !confirm('Bạn có chắc chắn muốn xoá sản phẩm này?')) return;
+    await fetch(`/api/products?id=${product.id}`, { method: 'DELETE' });
+    router.push('/products');
   };
 
-  const filteredProducts = products.filter((p) => {
-    const matchesSearch =
-      p.sku?.toLowerCase().includes(search.toLowerCase()) ||
-      p.name?.toLowerCase().includes(search.toLowerCase()) ||
-      p.name_zh?.toLowerCase().includes(search.toLowerCase()) ||
-      p.specification?.toLowerCase().includes(search.toLowerCase()) ||
-      p.category?.toLowerCase().includes(search.toLowerCase()) ||
-      p.supplier_name?.toLowerCase().includes(search.toLowerCase());
+  if (loading) {
+    return (
+      <div style={{ maxWidth: '1280px', margin: '0 auto', padding: '32px', fontFamily: 'Segoe UI, Arial, sans-serif' }}>
+        Đang tải chi tiết sản phẩm...
+      </div>
+    );
+  }
 
-    const matchesCategory =
-      selectedCategory === 'ALL' ||
-      (selectedCategory === 'UNCATEGORIZED' && (!p.category || p.category.trim() === '')) ||
-      p.category?.trim() === selectedCategory;
+  if (!product) {
+    return (
+      <div style={{ maxWidth: '1280px', margin: '0 auto', padding: '32px', fontFamily: 'Segoe UI, Arial, sans-serif' }}>
+        <p style={{ color: '#475569' }}>Không tìm thấy sản phẩm có mã ID #{productId}.</p>
+        <Link href="/products" style={{ color: '#0d56a6', fontWeight: 600 }}>
+          ← Quay lại danh mục hàng hoá
+        </Link>
+      </div>
+    );
+  }
 
-    return matchesSearch && matchesCategory;
-  });
-
-  const colSpanCount = showSupplierCol ? 11 : 10;
+  const currentMainImg = galleryImages[activeImgIndex] || galleryImages[0] || '';
+  const activeEditGroup = INDUSTRY_GROUPS.find((g) => g.prefix === editPrefix) || INDUSTRY_GROUPS[0];
+  const editSkuValid = editForm ? isSkuValidForGroup(editForm.sku, activeEditGroup.prefix) : true;
 
   return (
-    <div style={{ maxWidth: '1480px', margin: '0 auto', padding: '24px', fontFamily: 'Segoe UI, Arial, sans-serif' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
-        <h1 style={{ fontSize: '24px', fontWeight: 700, color: '#111827', margin: 0 }}>
-          Quản lý Danh mục Hàng hoá
-        </h1>
-        <span style={{ fontSize: '13px', color: '#64748b' }}>
-          Hiển thị <strong>{filteredProducts.length}</strong> / {products.length} mã hàng
-        </span>
+    <div style={{ maxWidth: '1280px', margin: '0 auto', padding: '24px', fontFamily: 'Segoe UI, Arial, sans-serif' }}>
+      {/* THANH ĐIỀU HƯỚNG */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '12px', marginBottom: '20px' }}>
+        <Link href="/products" style={{ color: '#0d56a6', fontWeight: 600, textDecoration: 'none', fontSize: '14px' }}>
+          ← Quay lại Danh mục Hàng hoá
+        </Link>
+
+        <div style={{ display: 'flex', gap: '10px' }}>
+          <button
+            type="button"
+            onClick={isEditing ? cancelEditing : startEditing}
+            style={{
+              padding: '8px 14px',
+              borderRadius: '6px',
+              border: '1px solid #cbd5e1',
+              backgroundColor: isEditing ? '#f1f5f9' : '#0d56a6',
+              color: isEditing ? '#0f172a' : '#ffffff',
+              fontWeight: 600,
+              fontSize: '13px',
+              cursor: 'pointer',
+            }}
+          >
+            {isEditing ? 'Huỷ chỉnh sửa' : '✏️ Sửa nhanh sản phẩm'}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDeleteProduct}
+            style={{
+              padding: '8px 14px',
+              borderRadius: '6px',
+              border: '1px solid #fecaca',
+              backgroundColor: '#fef2f2',
+              color: '#dc2626',
+              fontWeight: 600,
+              fontSize: '13px',
+              cursor: 'pointer',
+            }}
+          >
+            Xoá sản phẩm
+          </button>
+        </div>
       </div>
 
-      <div style={{ backgroundColor: '#ffffff', borderRadius: '10px', padding: '20px', boxShadow: '0 1px 4px rgba(0,0,0,0.08)' }}>
-        {/* THANH CÔNG CỤ */}
-        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '12px', marginBottom: '20px' }}>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
-            <button
-              onClick={() => {
-                setFormData(initialForm);
-                setManualImageUrl('');
-                setNewlyUploadedUrls([]);
-                setIsModalOpen(true);
-              }}
-              style={{ backgroundColor: '#10b981', color: '#ffffff', border: 'none', padding: '10px 16px', borderRadius: '6px', fontWeight: 600, cursor: 'pointer', fontSize: '14px' }}
-            >
-              + Thêm Sản Phẩm Mới
-            </button>
-
-            <label
-              style={{ backgroundColor: '#0d56a6', color: '#ffffff', padding: '10px 16px', borderRadius: '6px', fontWeight: 600, cursor: 'pointer', fontSize: '14px', display: 'inline-block' }}
-            >
-              {importingExcel ? '⏳ Đang tải lên Neon...' : '📥 Nhập từ File Excel'}
-              <input type="file" accept=".xlsx,.xls" onChange={handleExcelImport} style={{ display: 'none' }} disabled={importingExcel} />
-            </label>
-
-            <button
-              onClick={handleExportExcel}
-              style={{ backgroundColor: '#f8fafc', color: '#334155', border: '1px solid #cbd5e1', padding: '10px 16px', borderRadius: '6px', fontWeight: 600, cursor: 'pointer', fontSize: '14px' }}
-            >
-              📤 Xuất File Excel Mẫu
-            </button>
-
-            {/* Nút bật/tắt hiển thị cột Nhà cung cấp ở bảng danh mục lớn */}
-            <button
-              type="button"
-              onClick={() => setShowSupplierCol((prev) => !prev)}
-              style={{
-                backgroundColor: showSupplierCol ? '#fef3c7' : '#f8fafc',
-                color: showSupplierCol ? '#92400e' : '#475569',
-                border: showSupplierCol ? '1px solid #f59e0b' : '1px solid #cbd5e1',
-                padding: '10px 14px',
-                borderRadius: '6px',
-                fontWeight: 600,
-                cursor: 'pointer',
-                fontSize: '13px',
-              }}
-              title="Ẩn/hiện cột Nhà cung cấp trên bảng danh mục tổng"
-            >
-              {showSupplierCol ? '🙈 Ẩn cột NCC' : '👁️ Hiện cột NCC'}
-            </button>
+      {/* KHỐI THÔNG TIN CHI TIẾT */}
+      <div style={{ backgroundColor: '#ffffff', borderRadius: '10px', padding: '24px', boxShadow: '0 1px 4px rgba(0,0,0,0.08)', display: 'grid', gridTemplateColumns: 'minmax(280px, 420px) 1fr', gap: '28px' }}>
+        {/* CỘT ẢNH */}
+        <div>
+          <div
+            onClick={() => currentMainImg && setZoomed((z) => !z)}
+            style={{
+              height: '320px',
+              border: '1px solid #e2e8f0',
+              borderRadius: '8px',
+              backgroundColor: '#ffffff',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              overflow: 'hidden',
+              cursor: currentMainImg ? 'zoom-in' : 'default',
+              position: 'relative',
+            }}
+            title={currentMainImg ? 'Bấm để phóng to / thu nhỏ' : undefined}
+          >
+            {currentMainImg ? (
+              <img
+                src={currentMainImg}
+                alt={product.name}
+                style={{
+                  maxWidth: '100%',
+                  maxHeight: '100%',
+                  objectFit: 'contain',
+                  transform: zoomed ? 'scale(1.65)' : 'scale(1)',
+                  transition: 'transform 0.2s ease',
+                }}
+              />
+            ) : (
+              <span style={{ color: '#94a3b8', fontSize: '13px' }}>Chưa có hình ảnh R2</span>
+            )}
           </div>
 
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', alignItems: 'center' }}>
-            <select
-              value={selectedCategory}
-              onChange={(e) => setSelectedCategory(e.target.value)}
-              style={{ padding: '9px 12px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px', backgroundColor: '#ffffff', color: '#1e293b', minWidth: '190px', cursor: 'pointer' }}
-            >
-              <option value="ALL">📂 Tất cả danh mục ({products.length})</option>
-              {categories.map((cat) => (
-                <option key={cat} value={cat}>
-                  {cat}
-                </option>
+          {galleryImages.length > 1 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '12px' }}>
+              {galleryImages.map((img, i) => (
+                <button
+                  key={`${img}-${i}`}
+                  type="button"
+                  onClick={() => {
+                    setActiveImgIndex(i);
+                    setZoomed(false);
+                  }}
+                  style={{
+                    width: '56px',
+                    height: '56px',
+                    padding: '2px',
+                    borderRadius: '6px',
+                    border: i === activeImgIndex ? '2px solid #0d56a6' : '1px solid #cbd5e1',
+                    backgroundColor: '#ffffff',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <img src={img} alt={`Thumb ${i + 1}`} style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+                </button>
               ))}
-              <option value="UNCATEGORIZED">Chưa phân loại</option>
-            </select>
+            </div>
+          )}
+        </div>
 
-            <input
-              type="text"
-              placeholder="Tìm SKU, Tên, Quy cách, NCC..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              style={{ width: '280px', padding: '9px 14px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '14px', outline: 'none' }}
-            />
+        {/* CỘT THÔNG TIN */}
+        <div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
+            <span style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '14px', backgroundColor: '#f1f5f9', padding: '4px 10px', borderRadius: '6px', color: '#0f172a' }}>
+              {product.sku}
+            </span>
+
+            {detectedGroup ? (
+              <span style={{ fontSize: '13px', fontWeight: 600, backgroundColor: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', padding: '4px 12px', borderRadius: '999px' }}>
+                [{detectedGroup.prefix}] {detectedGroup.label}
+              </span>
+            ) : (
+              <span style={{ fontSize: '13px', fontWeight: 600, backgroundColor: '#fef3c7', color: '#92400e', padding: '4px 12px', borderRadius: '999px' }}>
+                {product.category || 'Chưa phân loại'}
+              </span>
+            )}
           </div>
-        </div>
 
-        {/* BẢNG DANH SÁCH SẢN PHẨM */}
-        <div style={{ overflowX: 'auto' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '14px' }}>
-            <thead>
-              <tr style={{ backgroundColor: '#f8fafc', borderBottom: '2px solid #e2e8f0', textAlign: 'left' }}>
-                <th style={{ padding: '12px' }}>SKU</th>
-                <th style={{ padding: '12px' }}>Tên Hàng Hoá</th>
-                <th style={{ padding: '12px' }}>Danh Mục</th>
-                {showSupplierCol && <th style={{ padding: '12px' }}>Nhà Cung Cấp</th>}
-                <th style={{ padding: '12px' }}>Tên Tiếng Trung</th>
-                <th style={{ padding: '12px' }}>Quy Cách</th>
-                <th style={{ padding: '12px' }}>ĐVT</th>
-                <th style={{ padding: '12px', textAlign: 'right' }}>Giá Vốn</th>
-                <th style={{ padding: '12px', textAlign: 'right' }}>Giá Bán</th>
-                <th style={{ padding: '12px', textAlign: 'center' }}>Tồn Kho</th>
-                <th style={{ padding: '12px', textAlign: 'center' }}>Hành Động</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
-                <tr>
-                  <td colSpan={colSpanCount} style={{ padding: '24px', textAlign: 'center', color: '#64748b' }}>Đang tải dữ liệu...</td>
-                </tr>
-              ) : filteredProducts.length > 0 ? (
-                filteredProducts.map((p) => {
-                  const thumbUrl = p.images?.[0] || p.image_url;
-                  const imgCount = p.images?.length || (p.image_url ? 1 : 0);
-                  return (
-                    <tr key={p.id || p.sku} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                      <td style={{ padding: '12px', fontWeight: 700, color: '#0f172a' }}>{p.sku}</td>
+          <h1 style={{ margin: '0 0 8px 0', fontSize: '22px', fontWeight: 700, color: '#0f172a' }}>
+            {product.name}
+          </h1>
+          {product.name_zh && (
+            <p style={{ margin: '0 0 16px 0', fontSize: '15px', color: '#0d56a6', fontWeight: 500 }}>
+              {product.name_zh}
+            </p>
+          )}
 
-                      <td style={{ padding: '12px' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                          {thumbUrl ? (
-                            <Link href={p.id ? `/products/${p.id}/detail` : '#'} style={{ position: 'relative', display: 'inline-block', flexShrink: 0 }}>
-                              <img
-                                src={thumbUrl}
-                                alt={p.name}
-                                style={{ width: '42px', height: '42px', objectFit: 'contain', backgroundColor: '#ffffff', borderRadius: '4px', border: '1px solid #e2e8f0' }}
-                              />
-                              {imgCount > 1 && (
-                                <span style={{ position: 'absolute', bottom: '-4px', right: '-4px', backgroundColor: '#0d56a6', color: '#fff', fontSize: '10px', fontWeight: 700, padding: '1px 4px', borderRadius: '4px' }}>
-                                  +{imgCount - 1}
-                                </span>
-                              )}
-                            </Link>
-                          ) : null}
-                          {p.id ? (
-                            <Link
-                              href={`/products/${p.id}/detail`}
-                              style={{ fontWeight: 600, color: '#0d56a6', textDecoration: 'none' }}
-                              title="Xem chi tiết sản phẩm & nhà cung cấp"
-                            >
-                              {p.name}
-                            </Link>
-                          ) : (
-                            <span style={{ fontWeight: 500, color: '#1e293b' }}>{p.name}</span>
-                          )}
-                        </div>
-                      </td>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', borderTop: '1px solid #f1f5f9', paddingTop: '16px', fontSize: '14px' }}>
+            <div>
+              <span style={{ color: '#64748b' }}>Quy cách:</span>{' '}
+              <strong style={{ color: '#1e293b' }}>{product.specification || '-'}</strong>
+            </div>
+            <div>
+              <span style={{ color: '#64748b' }}>Đơn vị tính:</span>{' '}
+              <strong style={{ color: '#1e293b' }}>{product.unit || 'Cái'}</strong>
+            </div>
+            <div>
+              <span style={{ color: '#64748b' }}>Nhà cung cấp:</span>{' '}
+              <strong style={{ color: '#92400e' }}>{product.supplier_name || '-'}</strong>
+            </div>
+            <div>
+              <span style={{ color: '#64748b' }}>
+                {detectedGroup?.prefix === 'OP' ? 'Số lượng đặt đơn:' : 'Tồn kho hiện tại:'}
+              </span>{' '}
+              <strong style={{ color: '#0f172a' }}>{Number(product.stock_quantity || 0).toLocaleString('vi-VN')}</strong>
+            </div>
+            <div>
+              <span style={{ color: '#64748b' }}>Giá vốn:</span>{' '}
+              <strong style={{ color: '#334155' }}>{Number(product.cost_price || 0).toLocaleString('vi-VN')} VNĐ</strong>
+            </div>
+            <div>
+              <span style={{ color: '#64748b' }}>Giá bán:</span>{' '}
+              <strong style={{ color: '#15803d', fontSize: '15px' }}>{Number(product.sell_price || 0).toLocaleString('vi-VN')} VNĐ</strong>
+            </div>
+          </div>
 
-                      <td style={{ padding: '12px' }}>
-                        {p.category ? (
-                          <span
-                            onClick={() => setSelectedCategory(p.category.trim())}
-                            title="Lọc theo danh mục này"
-                            style={{
-                              display: 'inline-block',
-                              padding: '3px 10px',
-                              borderRadius: '999px',
-                              fontSize: '12px',
-                              fontWeight: 600,
-                              backgroundColor: '#eff6ff',
-                              color: '#1d4ed8',
-                              border: '1px solid #dbeafe',
-                              cursor: 'pointer',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {p.category}
-                          </span>
-                        ) : (
-                          <span style={{ fontSize: '12px', color: '#94a3b8' }}>Chưa phân loại</span>
-                        )}
-                      </td>
-
-                      {showSupplierCol && (
-                        <td style={{ padding: '12px', color: '#92400e', fontWeight: 500 }}>
-                          {p.supplier_name || <span style={{ color: '#94a3b8', fontWeight: 400 }}>-</span>}
-                        </td>
-                      )}
-
-                      <td style={{ padding: '12px', color: '#0d56a6', fontWeight: 500 }}>{p.name_zh || '-'}</td>
-                      <td style={{ padding: '12px', color: '#475569' }}>{p.specification || '-'}</td>
-                      <td style={{ padding: '12px', color: '#64748b' }}>{p.unit || 'Cái'}</td>
-                      <td style={{ padding: '12px', textAlign: 'right', color: '#475569' }}>{Number(p.cost_price).toLocaleString('vi-VN')}</td>
-                      <td style={{ padding: '12px', textAlign: 'right', fontWeight: 700, color: '#15803d' }}>{Number(p.sell_price).toLocaleString('vi-VN')}</td>
-                      <td style={{ padding: '12px', textAlign: 'center', fontWeight: 600 }}>{p.stock_quantity}</td>
-                      <td style={{ padding: '12px', textAlign: 'center', whiteSpace: 'nowrap' }}>
-                        {p.id && (
-                          <Link
-                            href={`/products/${p.id}/detail`}
-                            style={{ color: '#059669', fontWeight: 600, textDecoration: 'none', marginRight: '10px' }}
-                          >
-                            Chi tiết
-                          </Link>
-                        )}
-                        <button
-                          onClick={() => handleOpenEdit(p)}
-                          style={{ background: 'none', border: 'none', color: '#2563eb', fontWeight: 600, cursor: 'pointer', marginRight: '10px' }}
-                        >
-                          Sửa
-                        </button>
-                        <button
-                          onClick={() => handleDelete(p.id)}
-                          style={{ background: 'none', border: 'none', color: '#dc2626', fontWeight: 600, cursor: 'pointer' }}
-                        >
-                          Xoá
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })
-              ) : (
-                <tr>
-                  <td colSpan={colSpanCount} style={{ padding: '24px', textAlign: 'center', color: '#94a3b8' }}>Không tìm thấy sản phẩm nào.</td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* MODAL THÊM / SỬA SẢN PHẨM */}
-      {isModalOpen && (
-        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '16px' }}>
-          <div style={{ backgroundColor: '#ffffff', width: '100%', maxWidth: '720px', borderRadius: '10px', padding: '24px', boxShadow: '0 10px 25px rgba(0,0,0,0.2)', maxHeight: '92vh', overflowY: 'auto' }}>
-            <h2 style={{ marginTop: 0, marginBottom: '20px', fontSize: '18px', fontWeight: 700 }}>
-              {formData.id ? 'Chỉnh sửa Sản phẩm' : 'Thêm Sản phẩm Mới'}
-            </h2>
-
-            <form onSubmit={handleSubmit} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
-              <div>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Mã SKU *</label>
-                <input required value={formData.sku} onChange={(e) => setFormData({ ...formData, sku: e.target.value })} style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }} />
+          {/* DANH SÁCH LINK R2 */}
+          {galleryImages.length > 0 && (
+            <div style={{ marginTop: '20px', padding: '12px', backgroundColor: '#f8fafc', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+              <div style={{ fontSize: '12px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
+                Link hình ảnh R2 ({galleryImages.length}/8):
               </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Đơn vị tính (ĐVT)</label>
-                <input value={formData.unit} onChange={(e) => setFormData({ ...formData, unit: e.target.value })} style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }} />
-              </div>
-
-              <div style={{ gridColumn: 'span 2' }}>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Tên Hàng Hoá (Tiếng Việt) *</label>
-                <input required value={formData.name} onChange={(e) => setFormData({ ...formData, name: e.target.value })} style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }} />
-              </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Tên Tiếng Trung (中文名称)</label>
-                <input value={formData.name_zh} onChange={(e) => setFormData({ ...formData, name_zh: e.target.value })} placeholder="VD: 无铅焊锡丝" style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }} />
-              </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Quy Cách (规格型号)</label>
-                <input value={formData.specification} onChange={(e) => setFormData({ ...formData, specification: e.target.value })} placeholder="VD: 0.8mm - Cuộn 500g" style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }} />
-              </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Danh Mục (Phân loại)</label>
-                <input
-                  list="category-suggestions"
-                  value={formData.category}
-                  onChange={(e) => setFormData({ ...formData, category: e.target.value })}
-                  placeholder="Chọn hoặc nhập phân loại..."
-                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
-                />
-                <datalist id="category-suggestions">
-                  {categories.map((cat) => (
-                    <option key={cat} value={cat} />
-                  ))}
-                </datalist>
-              </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Nhà Cung Cấp (Supplier)</label>
-                <input
-                  list="supplier-suggestions"
-                  value={formData.supplier_name}
-                  onChange={(e) => setFormData({ ...formData, supplier_name: e.target.value })}
-                  placeholder="Chọn hoặc nhập tên nhà cung cấp..."
-                  style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
-                />
-                <datalist id="supplier-suggestions">
-                  {allSupplierSuggestions.map((sup) => (
-                    <option key={sup} value={sup} />
-                  ))}
-                </datalist>
-              </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Giá Vốn (VNĐ)</label>
-                <input type="number" value={formData.cost_price} onChange={(e) => setFormData({ ...formData, cost_price: Number(e.target.value) })} style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }} />
-              </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Giá Bán (VNĐ)</label>
-                <input type="number" value={formData.sell_price} onChange={(e) => setFormData({ ...formData, sell_price: Number(e.target.value) })} style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }} />
-              </div>
-
-              <div style={{ gridColumn: 'span 2' }}>
-                <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Tồn Kho</label>
-                <input type="number" value={formData.stock_quantity} onChange={(e) => setFormData({ ...formData, stock_quantity: Number(e.target.value) })} style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }} />
-              </div>
-
-              {/* KHU VỰC QUẢN LÝ ẢNH & LINK R2 (TỐI ĐA 8 ẢNH) */}
-              <div style={{ gridColumn: 'span 2', backgroundColor: '#f8fafc', padding: '14px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                  <label style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a' }}>
-                    Hình ảnh sản phẩm trên Cloudflare R2 ({formData.images.length}/8 ảnh)
-                  </label>
-                  {formData.images.length < 8 && (
-                    <label style={{ backgroundColor: '#0d56a6', color: '#fff', padding: '5px 12px', borderRadius: '6px', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}>
-                      {uploadingImage ? '⏳ Đang tải lên R2...' : '+ Tải ảnh lên R2'}
-                      <input type="file" accept="image/*" multiple onChange={handleImageUpload} style={{ display: 'none' }} disabled={uploadingImage} />
-                    </label>
-                  )}
-                </div>
-
-                {formData.images.length < 8 && (
-                  <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                {galleryImages.map((url, i) => (
+                  <div key={`${url}-${i}`} style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                     <input
                       type="text"
-                      placeholder="Hoặc dán trực tiếp link ảnh R2 (https://erp-cdn.sayda.vn/...)"
-                      value={manualImageUrl}
-                      onChange={(e) => setManualImageUrl(e.target.value)}
-                      style={{ flex: 1, padding: '7px 10px', fontSize: '12px', border: '1px solid #cbd5e1', borderRadius: '6px', backgroundColor: '#fff' }}
+                      readOnly
+                      value={url}
+                      onClick={(e) => (e.target as HTMLInputElement).select()}
+                      style={{ flex: 1, fontSize: '12px', fontFamily: 'monospace', padding: '4px 8px', borderRadius: '4px', border: '1px solid #cbd5e1', backgroundColor: '#ffffff' }}
                     />
                     <button
                       type="button"
-                      onClick={handleAddManualUrl}
-                      style={{ padding: '7px 12px', fontSize: '12px', fontWeight: 600, backgroundColor: '#e2e8f0', color: '#1e293b', border: 'none', borderRadius: '6px', cursor: 'pointer' }}
+                      onClick={() => {
+                        navigator.clipboard?.writeText(url);
+                        alert('Đã sao chép link ảnh R2!');
+                      }}
+                      style={{ padding: '4px 10px', fontSize: '11px', fontWeight: 600, backgroundColor: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', borderRadius: '4px', cursor: 'pointer' }}
                     >
-                      Thêm link
+                      Copy
                     </button>
                   </div>
-                )}
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
 
-                {formData.images.length === 0 ? (
-                  <div style={{ fontSize: '12px', color: '#94a3b8', textAlign: 'center', padding: '12px 0' }}>
-                    Chưa có ảnh nào. Hãy tải ảnh lên R2 hoặc dán link ảnh (tối đa 8 ảnh).
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    {formData.images.map((url, idx) => (
-                      <div
-                        key={idx}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '10px',
-                          backgroundColor: '#ffffff',
-                          padding: '8px',
-                          borderRadius: '6px',
-                          border: idx === 0 ? '1.5px solid #0d56a6' : '1px solid #e2e8f0',
-                        }}
+      {/* FORM SỬA NHANH CHUẨN 10 NHÓM NGÀNH */}
+      {isEditing && editForm && (
+        <div style={{ marginTop: '24px', backgroundColor: '#ffffff', borderRadius: '10px', padding: '24px', boxShadow: '0 2px 8px rgba(0,0,0,0.1)', border: '1px solid #bfdbfe' }}>
+          <h2 style={{ marginTop: 0, marginBottom: '16px', fontSize: '18px', fontWeight: 700, color: '#0f172a' }}>
+            Chỉnh sửa thông tin sản phẩm (Chuẩn 10 nhóm ngành)
+          </h2>
+
+          <form onSubmit={handleSaveEdit} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
+            <div style={{ gridColumn: 'span 2' }}>
+              <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>
+                Nhóm ngành (10 nhóm chuẩn) *
+              </label>
+              <select
+                value={editPrefix}
+                onChange={(e) => handleEditGroupChange(e.target.value)}
+                style={{ width: '100%', padding: '9px 10px', border: '1.5px solid #93c5fd', borderRadius: '6px', fontWeight: 600, backgroundColor: '#f8fafc' }}
+              >
+                {INDUSTRY_GROUPS.map((g) => (
+                  <option key={g.prefix} value={g.prefix}>
+                    {g.label} — Tiền tố SKU: {g.prefix}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
+                <label style={{ fontSize: '13px', fontWeight: 600 }}>Mã SKU *</label>
+                <span style={{ fontSize: '11px', fontWeight: 700, color: editSkuValid ? '#15803d' : '#dc2626' }}>
+                  {editSkuValid ? `✓ Khớp ${activeEditGroup.prefix}` : `⚠ Cần ${activeEditGroup.prefix}-`}
+                </span>
+              </div>
+              <input
+                required
+                value={editForm.sku}
+                onChange={(e) => setEditForm({ ...editForm, sku: e.target.value.toUpperCase() })}
+                style={{ width: '100%', padding: '8px 10px', border: editSkuValid ? '1px solid #cbd5e1' : '1.5px solid #ef4444', borderRadius: '6px', fontWeight: 700 }}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Đơn vị tính</label>
+              <input
+                value={editForm.unit || ''}
+                onChange={(e) => setEditForm({ ...editForm, unit: e.target.value })}
+                style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
+              />
+            </div>
+
+            <div style={{ gridColumn: 'span 2' }}>
+              <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Tên Hàng Hoá *</label>
+              <input
+                required
+                value={editForm.name}
+                onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
+                style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Tên Tiếng Trung</label>
+              <input
+                value={editForm.name_zh || ''}
+                onChange={(e) => setEditForm({ ...editForm, name_zh: e.target.value })}
+                style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Quy cách</label>
+              <input
+                value={editForm.specification || ''}
+                onChange={(e) => setEditForm({ ...editForm, specification: e.target.value })}
+                style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Nhà cung cấp</label>
+              <input
+                list="detail-supplier-list"
+                value={editForm.supplier_name || ''}
+                onChange={(e) => setEditForm({ ...editForm, supplier_name: e.target.value })}
+                style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
+              />
+              <datalist id="detail-supplier-list">
+                {supplierOptions.map((sup) => (
+                  <option key={sup} value={sup} />
+                ))}
+              </datalist>
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Tồn kho / Số lượng</label>
+              <input
+                type="number"
+                value={editForm.stock_quantity ?? 0}
+                onChange={(e) => setEditForm({ ...editForm, stock_quantity: Number(e.target.value) })}
+                style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Giá vốn (VNĐ)</label>
+              <input
+                type="number"
+                value={editForm.cost_price ?? 0}
+                onChange={(e) => setEditForm({ ...editForm, cost_price: Number(e.target.value) })}
+                style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Giá bán (VNĐ)</label>
+              <input
+                type="number"
+                value={editForm.sell_price ?? 0}
+                onChange={(e) => setEditForm({ ...editForm, sell_price: Number(e.target.value) })}
+                style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }}
+              />
+            </div>
+
+            {/* QUẢN LÝ ẢNH R2 (TỐI ĐA 8 ẢNH) */}
+            <div style={{ gridColumn: 'span 2', backgroundColor: '#f8fafc', padding: '14px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                <span style={{ fontSize: '13px', fontWeight: 700 }}>
+                  Hình ảnh R2 ({(editForm.images || []).length}/8 ảnh)
+                </span>
+                {(editForm.images || []).length < 8 && (
+                  <label style={{ backgroundColor: '#0d56a6', color: '#fff', padding: '5px 12px', borderRadius: '6px', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}>
+                    {uploadingImage ? 'Đang tải...' : '+ Tải ảnh lên R2'}
+                    <input type="file" accept="image/*" multiple onChange={handleUploadImages} style={{ display: 'none' }} disabled={uploadingImage} />
+                  </label>
+                )}
+              </div>
+
+              {(editForm.images || []).length < 8 && (
+                <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
+                  <input
+                    type="text"
+                    placeholder="Dán link ảnh R2 (https://erp-cdn.sayda.vn/...)"
+                    value={manualImageUrl}
+                    onChange={(e) => setManualImageUrl(e.target.value)}
+                    style={{ flex: 1, padding: '6px 10px', fontSize: '12px', border: '1px solid #cbd5e1', borderRadius: '6px', backgroundColor: '#fff' }}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddManualUrl}
+                    style={{ padding: '6px 12px', fontSize: '12px', fontWeight: 600, backgroundColor: '#e2e8f0', border: 'none', borderRadius: '6px', cursor: 'pointer' }}
+                  >
+                    Thêm link
+                  </button>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {(editForm.images || []).map((url, idx) => (
+                  <div key={`${url}-${idx}`} style={{ display: 'flex', alignItems: 'center', gap: '10px', backgroundColor: '#fff', padding: '8px', borderRadius: '6px', border: idx === 0 ? '1.5px solid #0d56a6' : '1px solid #e2e8f0' }}>
+                    <img src={url} alt={`Ảnh ${idx + 1}`} style={{ width: '40px', height: '40px', objectFit: 'contain' }} />
+                    <input
+                      type="text"
+                      readOnly
+                      value={url}
+                      style={{ flex: 1, fontSize: '12px', fontFamily: 'monospace', padding: '4px 8px', borderRadius: '4px', border: '1px solid #e2e8f0', backgroundColor: '#f8fafc' }}
+                    />
+                    {idx > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleSetPrimaryImage(idx)}
+                        style={{ padding: '4px 8px', fontSize: '11px', fontWeight: 600, backgroundColor: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', borderRadius: '4px', cursor: 'pointer' }}
                       >
-                        <img
-                          src={url}
-                          alt={`Ảnh ${idx + 1}`}
-                          style={{ width: '44px', height: '44px', objectFit: 'contain', backgroundColor: '#ffffff', borderRadius: '4px', border: '1px solid #e2e8f0', flexShrink: 0 }}
-                        />
-
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '3px' }}>
-                            <span style={{ fontSize: '11px', fontWeight: 700, color: idx === 0 ? '#0d56a6' : '#64748b' }}>
-                              {idx === 0 ? '★ Ảnh đại diện chính' : `Ảnh phụ #${idx + 1}`}
-                            </span>
-                            {idx > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => handleSetMainImage(idx)}
-                                style={{ fontSize: '11px', color: '#2563eb', background: 'none', border: 'none', cursor: 'pointer', padding: 0, textDecoration: 'underline' }}
-                              >
-                                Đặt làm ảnh chính
-                              </button>
-                            )}
-                          </div>
-                          <input
-                            type="text"
-                            readOnly
-                            value={url}
-                            onClick={(e) => (e.target as HTMLInputElement).select()}
-                            style={{ width: '100%', fontSize: '12px', color: '#334155', backgroundColor: '#f1f5f9', border: '1px solid #e2e8f0', borderRadius: '4px', padding: '4px 8px', fontFamily: 'monospace' }}
-                          />
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard?.writeText(url);
-                            alert('Đã copy link ảnh R2!');
-                          }}
-                          style={{ padding: '5px 8px', fontSize: '11px', fontWeight: 600, backgroundColor: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', borderRadius: '4px', cursor: 'pointer', flexShrink: 0 }}
-                          title="Copy link R2"
-                        >
-                          Copy
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveImage(idx)}
-                          style={{ padding: '5px 8px', fontSize: '11px', fontWeight: 600, backgroundColor: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '4px', cursor: 'pointer', flexShrink: 0 }}
-                          title="Xoá ảnh này"
-                        >
-                          Xoá
-                        </button>
-                      </div>
-                    ))}
+                        Ảnh chính
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveImage(idx)}
+                      style={{ padding: '4px 8px', fontSize: '11px', fontWeight: 600, backgroundColor: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '4px', cursor: 'pointer' }}
+                    >
+                      Xoá
+                    </button>
                   </div>
-                )}
+                ))}
               </div>
+            </div>
 
-              <div style={{ gridColumn: 'span 2', display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '12px' }}>
-                <button type="button" onClick={handleCloseModal} style={{ padding: '9px 16px', borderRadius: '6px', border: '1px solid #cbd5e1', backgroundColor: '#ffffff', cursor: 'pointer' }}>
-                  Huỷ
-                </button>
-                <button type="submit" style={{ padding: '9px 20px', borderRadius: '6px', border: 'none', backgroundColor: '#0d56a6', color: '#ffffff', fontWeight: 600, cursor: 'pointer' }}>
-                  Lưu Sản Phẩm
-                </button>
-              </div>
-            </form>
-          </div>
+            <div style={{ gridColumn: 'span 2', display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+              <button type="button" onClick={cancelEditing} style={{ padding: '9px 16px', borderRadius: '6px', border: '1px solid #cbd5e1', backgroundColor: '#fff', cursor: 'pointer' }}>
+                Huỷ
+              </button>
+              <button type="submit" disabled={saving} style={{ padding: '9px 20px', borderRadius: '6px', border: 'none', backgroundColor: '#0d56a6', color: '#fff', fontWeight: 600, cursor: 'pointer' }}>
+                {saving ? 'Đang lưu...' : 'Lưu cập nhật'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>
