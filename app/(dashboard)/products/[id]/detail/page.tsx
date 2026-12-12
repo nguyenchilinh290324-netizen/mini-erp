@@ -65,12 +65,12 @@ function detectIndustryGroup(p: Partial<ProductDetail>): IndustryGroup | undefin
 
 function isSkuMatchingPrefix(sku: string, prefix: string): boolean {
   const clean = sku.trim().toUpperCase();
-  const p = prefix.toUpperCase();
+  const p = prefix.trim().toUpperCase();
   return clean.startsWith(`${p}-`) || clean.startsWith(`JMT-${p}-`);
 }
 
 function generateNextAvailableSku(prefix: string, existingSkus: string[]): string {
-  const p = prefix.toUpperCase();
+  const p = prefix.trim().toUpperCase();
   const regex = new RegExp(`^(?:JMT-)?${p}-(?:[A-Z0-9]+-)?(\\d+)$`, 'i');
   const existingSet = new Set(existingSkus.map((s) => s.trim().toUpperCase()));
   let maxNum = 0;
@@ -114,33 +114,44 @@ export default function ProductDetailPage() {
   const [formData, setFormData] = useState<ProductDetail | null>(null);
 
   const loadProductDetail = useCallback(async () => {
-    if (!id) return;
+    if (!id) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
-      const res = await fetch(`/api/products?id=${id}`);
+      const res = await fetch(`/api/products?id=${id}`, { cache: 'no-store' });
+      if (!res.ok) {
+        setProduct(null);
+        setFormData(null);
+        setTransactions([]);
+        return;
+      }
       const data = await res.json();
-      if (data.product) {
+      const rawProduct = data?.product ?? (Array.isArray(data) ? data[0] : null);
+
+      if (rawProduct) {
         const imgs: string[] =
-          Array.isArray(data.product.images) && data.product.images.length > 0
-            ? data.product.images.slice(0, 8)
-            : data.product.image_url
-            ? [data.product.image_url]
+          Array.isArray(rawProduct.images) && rawProduct.images.length > 0
+            ? rawProduct.images.slice(0, 8)
+            : rawProduct.image_url
+            ? [rawProduct.image_url]
             : [];
 
-        const grp = detectIndustryGroup(data.product);
+        const grp = detectIndustryGroup(rawProduct);
         const normalized: ProductDetail = {
-          id: data.product.id,
-          sku: data.product.sku || '',
-          name: data.product.name || '',
-          name_zh: data.product.name_zh || '',
-          specification: data.product.specification || data.product.specifications || '',
-          category: data.product.category || grp?.label || '',
-          supplier_name: data.product.supplier_name || '',
-          unit: data.product.unit || 'Cái',
-          cost_price: Number(data.product.cost_price || 0),
-          sell_price: Number(data.product.sell_price || 0),
-          stock_quantity: Number(data.product.stock_quantity || 0),
-          image_url: imgs[0] || data.product.image_url || '',
+          id: Number(rawProduct.id),
+          sku: rawProduct.sku || '',
+          name: rawProduct.name || '',
+          name_zh: rawProduct.name_zh || '',
+          specification: rawProduct.specification || rawProduct.specifications || '',
+          category: rawProduct.category || grp?.label || '',
+          supplier_name: rawProduct.supplier_name || '',
+          unit: rawProduct.unit || 'Cái',
+          cost_price: Number(rawProduct.cost_price || 0),
+          sell_price: Number(rawProduct.sell_price || 0),
+          stock_quantity: Number(rawProduct.stock_quantity || 0),
+          image_url: imgs[0] || rawProduct.image_url || '',
           images: imgs,
         };
 
@@ -148,21 +159,25 @@ export default function ProductDetailPage() {
         setFormData(normalized);
         setSelectedGroupPrefix(grp?.prefix || 'EL');
         setSelectedImageIndex(0);
+      } else {
+        setProduct(null);
+        setFormData(null);
       }
-      setTransactions(data.transactions || []);
+      setTransactions(Array.isArray(data?.transactions) ? data.transactions : []);
     } catch (err) {
       console.error('Lỗi tải chi tiết sản phẩm:', err);
+      setProduct(null);
+      setFormData(null);
     } finally {
       setLoading(false);
     }
   }, [id]);
 
-  // Lấy danh sách SKU hiện có (để gợi ý mã SKU mới không trùng) & gợi ý Nhà cung cấp
   useEffect(() => {
-    fetch('/api/products')
+    fetch('/api/products', { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : []))
       .then((data) => {
-        const list = Array.isArray(data) ? data : data.products || [];
+        const list = Array.isArray(data) ? data : data?.products || [];
         const skus: string[] = list
           .map((item: any) => String(item.sku || '').trim().toUpperCase())
           .filter((s: string): s is string => Boolean(s));
@@ -170,10 +185,10 @@ export default function ProductDetailPage() {
       })
       .catch(() => {});
 
-    fetch('/api/suppliers')
+    fetch('/api/suppliers', { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : []))
       .then((data) => {
-        const list = Array.isArray(data) ? data : data.suppliers || [];
+        const list = Array.isArray(data) ? data : data?.suppliers || [];
         const names: string[] = list
           .map((s: any) => String(s.name || s.company_name || '').trim())
           .filter((name: string): name is string => Boolean(name));
@@ -454,7 +469,6 @@ export default function ProductDetailPage() {
 
   return (
     <div style={{ maxWidth: '1280px', margin: '0 auto', padding: '24px', fontFamily: 'Segoe UI, sans-serif' }}>
-      {/* Thanh Breadcrumb & Nút Chỉnh sửa nhanh */}
       <div style={{ marginBottom: '20px', display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
           <Link href="/products" style={{ textDecoration: 'none', color: '#0d56a6', fontSize: '14px', fontWeight: 600 }}>
@@ -527,9 +541,7 @@ export default function ProductDetailPage() {
         </div>
       </div>
 
-      {/* KHỐI NỘI DUNG CHÍNH */}
       <div style={{ display: 'grid', gridTemplateColumns: '420px 1fr', gap: '32px', backgroundColor: '#ffffff', padding: '32px', borderRadius: '12px', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)' }}>
-        {/* CỘT TRÁI: GALLERY HÌNH ẢNH NỀN TRẮNG (TỐI ĐA 8 ẢNH) */}
         <div>
           <div
             onClick={() => {
@@ -630,11 +642,9 @@ export default function ProductDetailPage() {
           )}
         </div>
 
-        {/* CỘT PHẢI: CHẾ ĐỘ CHỈNH SỬA HOẶC XEM CHI TIẾT */}
         {isEditing ? (
           <form onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
-              {/* CHỌN 1 TRONG 10 NHÓM NGÀNH */}
               <div style={{ gridColumn: 'span 2' }}>
                 <label style={{ display: 'block', fontSize: '13px', fontWeight: 600, marginBottom: '4px', color: '#334155' }}>
                   Nhóm Ngành Hàng Hoá (10 nhóm chuẩn) *
@@ -662,7 +672,6 @@ export default function ProductDetailPage() {
                 </select>
               </div>
 
-              {/* MÃ SKU (HỖ TRỢ NHẬP SKU MỚI HOẶC TỰ GỢI Ý) */}
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
                   <label style={{ fontSize: '13px', fontWeight: 600, color: '#334155' }}>Mã SKU *</label>
@@ -818,7 +827,6 @@ export default function ProductDetailPage() {
               </div>
             </div>
 
-            {/* KHU VỰC QUẢN LÝ 8 ẢNH CLOUDFLARE R2 TRỰC TIẾP */}
             <div style={{ backgroundColor: '#f8fafc', padding: '16px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
                 <span style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a' }}>
@@ -953,7 +961,6 @@ export default function ProductDetailPage() {
             </div>
           </form>
         ) : (
-          /* CHẾ ĐỘ XEM CHI TIẾT: HIỂN THỊ ĐẦY ĐỦ NHÀ CUNG CẤP & 10 NHÓM NGÀNH */
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px' }}>
               <div>
@@ -1007,7 +1014,6 @@ export default function ProductDetailPage() {
               </div>
             </div>
 
-            {/* THÔNG TIN PHÂN LOẠI, NHÀ CUNG CẤP & QUY CÁCH */}
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', marginBottom: '24px', backgroundColor: '#f8fafc', padding: '16px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
               <div>
                 <p style={{ margin: '0 0 4px', fontSize: '12px', color: '#64748b' }}>Nhóm ngành / Danh mục (Category):</p>
@@ -1045,7 +1051,6 @@ export default function ProductDetailPage() {
         )}
       </div>
 
-      {/* LỊCH SỬ BIẾN ĐỘNG KHO */}
       <div style={{ marginTop: '24px', backgroundColor: '#ffffff', padding: '24px', borderRadius: '12px', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)' }}>
         <h3 style={{ margin: '0 0 16px 0', fontSize: '16px', color: '#0f172a' }}>
           Lịch sử Xuất / Nhập Kho gần đây
@@ -1078,7 +1083,6 @@ export default function ProductDetailPage() {
         )}
       </div>
 
-      {/* MODAL LIGHTBOX PHÓNG TO ẢNH TOÀN MÀN HÌNH */}
       {isLightboxOpen && activeImage && (
         <div
           onClick={() => {
