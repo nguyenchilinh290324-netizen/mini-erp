@@ -45,11 +45,13 @@ const RANGE_PRESETS: { key: Exclude<DateRangePreset, 'custom'>; label: string }[
 ];
 
 const STATUS_TABS = [
-  { key: 'ALL', label: 'Tất cả' },
-  { key: 'PENDING', label: 'Chờ duyệt' },
-  { key: 'APPROVED', label: 'Đã duyệt / Chờ nhập' },
-  { key: 'COMPLETED', label: 'Đã nhập kho' },
-  { key: 'CANCELLED', label: 'Đã huỷ' },
+  { key: 'ALL', label: 'Tất cả', activeBg: '#eff6ff', activeColor: '#1d4ed8', activeBorder: '#2563eb' },
+  { key: 'PENDING', label: 'Chờ duyệt', activeBg: '#f1f5f9', activeColor: '#334155', activeBorder: '#64748b' },
+  { key: 'ORDERED', label: 'Đã đặt hàng', activeBg: '#fef9c3', activeColor: '#a16207', activeBorder: '#eab308' },
+  { key: 'APPROVED', label: 'Đã duyệt / Chờ nhập', activeBg: '#dbeafe', activeColor: '#1d4ed8', activeBorder: '#3b82f6' },
+  { key: 'COMPLETED', label: 'Đã nhập kho', activeBg: '#dcfce7', activeColor: '#15803d', activeBorder: '#22c55e' },
+  { key: 'INVOICED', label: 'Đã xuất hoá đơn', activeBg: '#ffedd5', activeColor: '#c2410c', activeBorder: '#f97316' },
+  { key: 'CANCELLED', label: 'Đã huỷ', activeBg: '#fee2e2', activeColor: '#dc2626', activeBorder: '#ef4444' },
 ];
 
 function toLocalDateStr(d: Date): string {
@@ -65,7 +67,7 @@ function getPresetRange(preset: Exclude<DateRangePreset, 'custom'>): { from: str
   const m = now.getMonth();
 
   if (preset === 'this_week' || preset === 'last_week') {
-    const day = now.getDay(); // 0: CN, 1: T2 ... 6: T7
+    const day = now.getDay();
     const diffToMonday = day === 0 ? -6 : 1 - day;
     const monday = new Date(y, m, now.getDate() + diffToMonday - (preset === 'last_week' ? 7 : 0));
     const sunday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6);
@@ -134,7 +136,14 @@ function PurchaseOrdersContent() {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [isApproving, setIsApproving] = useState(false);
 
-  // Debounce ô tìm kiếm 300ms để hạn chế spam query lên DB
+  // Popup cập nhật Hoá đơn điện tử, Ghi chú & Trạng thái
+  const [invoiceOrder, setInvoiceOrder] = useState<any>(null);
+  const [invoiceUrl, setInvoiceUrl] = useState('');
+  const [invoiceNotes, setInvoiceNotes] = useState('');
+  const [invoiceStatus, setInvoiceStatus] = useState('COMPLETED');
+  const [savingInvoice, setSavingInvoice] = useState(false);
+  const [invoiceError, setInvoiceError] = useState<string | null>(null);
+
   useEffect(() => {
     const timer = setTimeout(() => {
       setSearchQuery(searchInput.trim());
@@ -142,7 +151,6 @@ function PurchaseOrdersContent() {
     return () => clearTimeout(timer);
   }, [searchInput]);
 
-  // Đồng bộ URL để F5 hoặc chia sẻ link vẫn giữ nguyên bộ lọc
   useEffect(() => {
     const params = new URLSearchParams();
     if (rangePreset) params.set('range', rangePreset);
@@ -180,7 +188,6 @@ function PurchaseOrdersContent() {
       }
 
       if (Array.isArray(data)) {
-        // Trường hợp API bản cũ
         setOrders(data);
         setSummary(EMPTY_SUMMARY);
       } else {
@@ -234,6 +241,59 @@ function PurchaseOrdersContent() {
     }
   };
 
+  const openInvoiceModal = (order: any) => {
+    setInvoiceOrder(order);
+    setInvoiceUrl(order.pdf_url || '');
+    setInvoiceNotes(order.notes || '');
+    setInvoiceStatus((order.status || 'PENDING').toUpperCase());
+    setInvoiceError(null);
+  };
+
+  const handleSaveInvoice = async () => {
+    if (!invoiceOrder) return;
+    setSavingInvoice(true);
+    setInvoiceError(null);
+
+    try {
+      const res = await fetch(`/api/purchase-orders/${invoiceOrder.id}/invoice`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pdf_url: invoiceUrl.trim(),
+          notes: invoiceNotes.trim(),
+          status: invoiceStatus,
+        }),
+      });
+      const data = await res.json();
+
+      if (!res.ok) {
+        setInvoiceError(data?.error || 'Không thể lưu thông tin hoá đơn');
+        return;
+      }
+
+      const updated = data.order;
+      setInvoiceOrder(null);
+      if (selectedOrder && selectedOrder.id === invoiceOrder.id) {
+        setSelectedOrder((prev: any) =>
+          prev
+            ? {
+                ...prev,
+                pdf_url: updated.pdf_url,
+                notes: updated.notes,
+                status: updated.status,
+              }
+            : prev
+        );
+      }
+      // Tải lại để số đếm trên thanh trạng thái và KPI luôn chính xác
+      await loadOrders();
+    } catch {
+      setInvoiceError('Lỗi kết nối máy chủ khi lưu hoá đơn');
+    } finally {
+      setSavingInvoice(false);
+    }
+  };
+
   const handleApprove = async () => {
     if (
       !selectedOrder ||
@@ -271,9 +331,10 @@ function PurchaseOrdersContent() {
         return (
           <span
             style={{
-              background: '#fef3c7',
-              color: '#d97706',
-              padding: '4px 8px',
+              background: '#f1f5f9',
+              color: '#475569',
+              border: '1px solid #cbd5e1',
+              padding: '4px 9px',
               borderRadius: '4px',
               fontWeight: 600,
               fontSize: '12px',
@@ -283,13 +344,31 @@ function PurchaseOrdersContent() {
             ⏳ CHỜ DUYỆT
           </span>
         );
+      case 'ORDERED':
+        return (
+          <span
+            style={{
+              background: '#fef9c3',
+              color: '#a16207',
+              border: '1px solid #facc15',
+              padding: '4px 9px',
+              borderRadius: '4px',
+              fontWeight: 700,
+              fontSize: '12px',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            🛒 ĐÃ ĐẶT HÀNG
+          </span>
+        );
       case 'APPROVED':
         return (
           <span
             style={{
               background: '#dbeafe',
               color: '#2563eb',
-              padding: '4px 8px',
+              border: '1px solid #93c5fd',
+              padding: '4px 9px',
               borderRadius: '4px',
               fontWeight: 600,
               fontSize: '12px',
@@ -304,15 +383,33 @@ function PurchaseOrdersContent() {
           <span
             style={{
               background: '#dcfce7',
-              color: '#16a34a',
-              padding: '4px 8px',
+              color: '#15803d',
+              border: '1px solid #86efac',
+              padding: '4px 9px',
               borderRadius: '4px',
-              fontWeight: 600,
+              fontWeight: 700,
               fontSize: '12px',
               whiteSpace: 'nowrap',
             }}
           >
             ✅ ĐÃ NHẬP KHO
+          </span>
+        );
+      case 'INVOICED':
+        return (
+          <span
+            style={{
+              background: '#ffedd5',
+              color: '#c2410c',
+              border: '1px solid #fdba74',
+              padding: '4px 9px',
+              borderRadius: '4px',
+              fontWeight: 700,
+              fontSize: '12px',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            🧾 ĐÃ XUẤT HOÁ ĐƠN
           </span>
         );
       case 'CANCELLED':
@@ -321,7 +418,8 @@ function PurchaseOrdersContent() {
             style={{
               background: '#fee2e2',
               color: '#dc2626',
-              padding: '4px 8px',
+              border: '1px solid #fca5a5',
+              padding: '4px 9px',
               borderRadius: '4px',
               fontWeight: 600,
               fontSize: '12px',
@@ -353,7 +451,7 @@ function PurchaseOrdersContent() {
   return (
     <div
       style={{
-        maxWidth: '1360px',
+        maxWidth: '1380px',
         margin: '0 auto',
         padding: '24px',
         fontFamily: 'Segoe UI, Arial, sans-serif',
@@ -375,7 +473,7 @@ function PurchaseOrdersContent() {
             🛒 Quản lý Đơn Mua Hàng (PO)
           </h1>
           <p style={{ color: '#64748b', marginTop: '4px', fontSize: '14px' }}>
-            Giám sát tiến độ mua hàng theo tuần/tháng, trạng thái duyệt &amp; công nợ NCC
+            Giám sát tiến độ mua hàng theo tuần/tháng, trạng thái đơn, hoá đơn điện tử &amp; công nợ NCC
           </p>
         </div>
         <Link
@@ -639,7 +737,7 @@ function PurchaseOrdersContent() {
           />
         </div>
 
-        {/* HÀNG 3: TAB TRẠNG THÁI CÓ ĐẾM SỐ ĐƠN */}
+        {/* HÀNG 3: THANH TRẠNG THÁI MỞ RỘNG */}
         <div
           style={{
             display: 'flex',
@@ -667,9 +765,9 @@ function PurchaseOrdersContent() {
                   fontSize: '13px',
                   fontWeight: 600,
                   cursor: 'pointer',
-                  border: active ? '1px solid #2563eb' : '1px solid #e2e8f0',
-                  backgroundColor: active ? '#eff6ff' : '#fff',
-                  color: active ? '#1d4ed8' : '#475569',
+                  border: `1px solid ${active ? tab.activeBorder : '#e2e8f0'}`,
+                  backgroundColor: active ? tab.activeBg : '#fff',
+                  color: active ? tab.activeColor : '#475569',
                   display: 'flex',
                   alignItems: 'center',
                   gap: '6px',
@@ -681,7 +779,7 @@ function PurchaseOrdersContent() {
                     fontSize: '11px',
                     padding: '1px 7px',
                     borderRadius: '999px',
-                    backgroundColor: active ? '#2563eb' : '#f1f5f9',
+                    backgroundColor: active ? tab.activeBorder : '#f1f5f9',
                     color: active ? '#fff' : '#475569',
                   }}
                 >
@@ -725,7 +823,7 @@ function PurchaseOrdersContent() {
                 <th style={{ padding: '12px' }}>Dự Kiến (ETA)</th>
                 <th style={{ padding: '12px', textAlign: 'right' }}>Tổng Tiền (VND)</th>
                 <th style={{ padding: '12px', textAlign: 'center' }}>Thanh Toán</th>
-                <th style={{ padding: '12px', textAlign: 'center' }}>Trạng Thái</th>
+                <th style={{ padding: '12px', textAlign: 'center' }}>Trạng Thái / HĐĐT</th>
                 <th style={{ padding: '12px', textAlign: 'center' }}>Thao Tác</th>
               </tr>
             </thead>
@@ -738,13 +836,22 @@ function PurchaseOrdersContent() {
                 </tr>
               ) : orders.length > 0 ? (
                 orders.map((o) => {
+                  const hasInvoiceInfo = Boolean(o.pdf_url || o.notes);
                   const payBadge = getPaymentBadge(o.payment_status);
                   const remaining = Number(
                     o.remaining_amount ?? Number(o.total_amount || 0) - Number(o.paid_amount || 0)
                   );
+
                   return (
                     <tr key={o.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                      <td style={{ padding: '12px', fontWeight: 700, color: '#0d56a6', whiteSpace: 'nowrap' }}>
+                      <td
+                        style={{
+                          padding: '12px',
+                          fontWeight: 700,
+                          color: '#0d56a6',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
                         {o.display_number}
                       </td>
                       <td style={{ padding: '12px', fontWeight: 600 }}>
@@ -807,9 +914,81 @@ function PurchaseOrdersContent() {
                           </div>
                         )}
                       </td>
-                      <td style={{ padding: '12px', textAlign: 'center' }}>
-                        {getStatusBadge(o.status)}
+
+                      {/* CỘT TRẠNG THÁI + LINK PDF HOÁ ĐƠN ĐIỆN TỬ & GHI CHÚ */}
+                      <td style={{ padding: '12px', textAlign: 'center', verticalAlign: 'middle' }}>
+                        <div>{getStatusBadge(o.status)}</div>
+
+                        <div
+                          style={{
+                            marginTop: '6px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'center',
+                            gap: '4px',
+                          }}
+                        >
+                          {o.pdf_url && (
+                            <a
+                              href={o.pdf_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              style={{
+                                fontSize: '11px',
+                                fontWeight: 600,
+                                color: '#0d56a6',
+                                textDecoration: 'none',
+                                backgroundColor: '#eff6ff',
+                                border: '1px solid #bfdbfe',
+                                padding: '2px 8px',
+                                borderRadius: '4px',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              📄 Mở PDF HĐĐT
+                            </a>
+                          )}
+
+                          {o.notes && (
+                            <div
+                              title={o.notes}
+                              style={{
+                                fontSize: '11px',
+                                color: '#475569',
+                                maxWidth: '185px',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              📝 {o.notes}
+                            </div>
+                          )}
+
+                          {o.status !== 'CANCELLED' && (
+                            <button
+                              type="button"
+                              onClick={() => openInvoiceModal(o)}
+                              style={{
+                                fontSize: '11px',
+                                fontWeight: 600,
+                                color: hasInvoiceInfo ? '#334155' : '#0f766e',
+                                backgroundColor: hasInvoiceInfo ? '#f8fafc' : '#f0fdfa',
+                                border: hasInvoiceInfo
+                                  ? '1px dashed #cbd5e1'
+                                  : '1px dashed #5eead4',
+                                padding: '2px 8px',
+                                borderRadius: '4px',
+                                cursor: 'pointer',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {hasInvoiceInfo ? '✏️ Sửa HĐ / Ghi chú' : '+ HĐĐT / Ghi chú'}
+                            </button>
+                          )}
+                        </div>
                       </td>
+
                       <td style={{ padding: '12px', textAlign: 'center' }}>
                         <div style={{ display: 'flex', gap: '8px', justifyContent: 'center' }}>
                           <button
@@ -863,6 +1042,207 @@ function PurchaseOrdersContent() {
           </table>
         </div>
       </div>
+
+      {/* POPUP CẬP NHẬT TRẠNG THÁI, LINK PDF HOÁ ĐƠN & GHI CHÚ */}
+      {invoiceOrder && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(0,0,0,0.5)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 10000,
+            padding: '16px',
+          }}
+        >
+          <div
+            style={{
+              backgroundColor: '#fff',
+              width: '100%',
+              maxWidth: '520px',
+              borderRadius: '10px',
+              padding: '22px',
+              boxShadow: '0 10px 25px rgba(0,0,0,0.18)',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                borderBottom: '1px solid #e2e8f0',
+                paddingBottom: '10px',
+                marginBottom: '16px',
+              }}
+            >
+              <h3 style={{ margin: 0, fontSize: '17px', color: '#0f172a' }}>
+                Hoá đơn &amp; Ghi chú —{' '}
+                <span style={{ color: '#0d56a6' }}>{invoiceOrder.display_number}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setInvoiceOrder(null)}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  fontSize: '22px',
+                  cursor: 'pointer',
+                  color: '#64748b',
+                }}
+              >
+                &times;
+              </button>
+            </div>
+
+            {invoiceError && (
+              <div
+                style={{
+                  backgroundColor: '#fef2f2',
+                  border: '1px solid #fecaca',
+                  color: '#b91c1c',
+                  padding: '8px 12px',
+                  borderRadius: '6px',
+                  marginBottom: '12px',
+                  fontSize: '13px',
+                }}
+              >
+                {invoiceError}
+              </div>
+            )}
+
+            <div style={{ marginBottom: '14px' }}>
+              <label
+                style={{
+                  display: 'block',
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  color: '#334155',
+                  marginBottom: '6px',
+                }}
+              >
+                Trạng thái đơn hàng
+              </label>
+              <select
+                value={invoiceStatus}
+                onChange={(e) => setInvoiceStatus(e.target.value)}
+                style={{
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  padding: '9px 12px',
+                  border: '1px solid #cbd5e1',
+                  borderRadius: '6px',
+                  fontSize: '13px',
+                  backgroundColor: '#fff',
+                }}
+              >
+                <option value="PENDING">⏳ Chờ duyệt</option>
+                <option value="ORDERED">🛒 Đã đặt hàng</option>
+                <option value="APPROVED">📝 Đã duyệt / Chờ nhập</option>
+                <option value="COMPLETED">✅ Đã nhập kho</option>
+                <option value="INVOICED">🧾 Đã xuất hoá đơn</option>
+                <option value="CANCELLED">❌ Đã huỷ</option>
+              </select>
+            </div>
+
+            <div style={{ marginBottom: '14px' }}>
+              <label
+                style={{
+                  display: 'block',
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  color: '#334155',
+                  marginBottom: '6px',
+                }}
+              >
+                Link PDF hoá đơn điện tử (Drive / R2 / Cổng HĐĐT)
+              </label>
+              <input
+                type="url"
+                placeholder="https://..."
+                value={invoiceUrl}
+                onChange={(e) => setInvoiceUrl(e.target.value)}
+                style={{
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  padding: '9px 12px',
+                  border: '1px solid #cbd5e1',
+                  borderRadius: '6px',
+                  fontSize: '13px',
+                }}
+              />
+            </div>
+
+            <div style={{ marginBottom: '18px' }}>
+              <label
+                style={{
+                  display: 'block',
+                  fontSize: '13px',
+                  fontWeight: 600,
+                  color: '#334155',
+                  marginBottom: '6px',
+                }}
+              >
+                Ghi chú đối soát (số HĐ, ký hiệu, ngày xuất, vận đơn...)
+              </label>
+              <textarea
+                rows={4}
+                placeholder="VD: HĐĐT số 0001234, ký hiệu 1C26TKM, xuất ngày 24/12/2026..."
+                value={invoiceNotes}
+                onChange={(e) => setInvoiceNotes(e.target.value)}
+                style={{
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  padding: '9px 12px',
+                  border: '1px solid #cbd5e1',
+                  borderRadius: '6px',
+                  fontSize: '13px',
+                  resize: 'vertical',
+                  fontFamily: 'inherit',
+                }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => setInvoiceOrder(null)}
+                disabled={savingInvoice}
+                style={{
+                  padding: '8px 16px',
+                  borderRadius: '6px',
+                  border: '1px solid #cbd5e1',
+                  background: '#fff',
+                  cursor: 'pointer',
+                  fontWeight: 600,
+                  fontSize: '13px',
+                }}
+              >
+                Huỷ
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveInvoice}
+                disabled={savingInvoice}
+                style={{
+                  padding: '8px 18px',
+                  borderRadius: '6px',
+                  border: 'none',
+                  background: '#0d56a6',
+                  color: '#fff',
+                  fontWeight: 600,
+                  fontSize: '13px',
+                  cursor: savingInvoice ? 'not-allowed' : 'pointer',
+                  opacity: savingInvoice ? 0.7 : 1,
+                }}
+              >
+                {savingInvoice ? 'Đang lưu...' : 'Lưu thông tin'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* POPUP CHI TIẾT ĐƠN HÀNG */}
       {selectedOrder && (
@@ -921,7 +1301,7 @@ function PurchaseOrdersContent() {
                 display: 'grid',
                 gridTemplateColumns: '1fr 1fr',
                 gap: '20px',
-                marginBottom: '24px',
+                marginBottom: '16px',
                 backgroundColor: '#f8fafc',
                 padding: '16px',
                 borderRadius: '8px',
@@ -947,6 +1327,62 @@ function PurchaseOrdersContent() {
                   Trạng thái hiện tại: {getStatusBadge(selectedOrder.status)}
                 </p>
               </div>
+            </div>
+
+            {/* KHU VỰC HOÁ ĐƠN ĐIỆN TỬ & GHI CHÚ */}
+            <div
+              style={{
+                backgroundColor: '#f0f9ff',
+                border: '1px solid #bae6fd',
+                borderRadius: '8px',
+                padding: '12px 16px',
+                marginBottom: '20px',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'flex-start',
+                gap: '12px',
+              }}
+            >
+              <div style={{ fontSize: '13px', color: '#0f172a' }}>
+                <div style={{ fontWeight: 700, marginBottom: '4px' }}>
+                  Hoá đơn điện tử &amp; Ghi chú
+                </div>
+                <div style={{ marginBottom: '4px' }}>
+                  Link PDF:{' '}
+                  {selectedOrder.pdf_url ? (
+                    <a
+                      href={selectedOrder.pdf_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{ color: '#0d56a6', fontWeight: 600 }}
+                    >
+                      Mở PDF hoá đơn ↗
+                    </a>
+                  ) : (
+                    <span style={{ color: '#64748b' }}>Chưa cập nhật</span>
+                  )}
+                </div>
+                <div style={{ whiteSpace: 'pre-wrap', color: '#334155' }}>
+                  Ghi chú: {selectedOrder.notes || 'Chưa có ghi chú'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => openInvoiceModal(selectedOrder)}
+                style={{
+                  padding: '6px 12px',
+                  borderRadius: '6px',
+                  border: '1px solid #0284c7',
+                  background: '#fff',
+                  color: '#0369a1',
+                  fontWeight: 600,
+                  fontSize: '12px',
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                ✏️ Cập nhật HĐ / Trạng thái
+              </button>
             </div>
 
             <h3 style={{ fontSize: '16px', marginBottom: '12px', color: '#334155' }}>
@@ -1114,7 +1550,7 @@ export default function PurchaseOrdersPage() {
       fallback={
         <div
           style={{
-            maxWidth: '1360px',
+            maxWidth: '1380px',
             margin: '0 auto',
             padding: '24px',
             fontFamily: 'Segoe UI, Arial, sans-serif',

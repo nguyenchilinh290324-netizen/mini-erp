@@ -183,7 +183,7 @@ export async function GET(req: Request) {
         (
           o.expected_date IS NOT NULL
           AND o.expected_date < CURRENT_DATE
-          AND UPPER(COALESCE(o.status, '')) NOT IN ('COMPLETED', 'RECEIVED', 'CANCELLED')
+          AND UPPER(COALESCE(o.status, '')) NOT IN ('COMPLETED', 'RECEIVED', 'INVOICED', 'CANCELLED')
         ) AS is_overdue
       FROM orders o
       LEFT JOIN suppliers s ON o.partner_id = s.id
