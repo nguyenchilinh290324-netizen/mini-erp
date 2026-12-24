@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import Link from 'next/link';
 import * as XLSX from 'xlsx';
 
@@ -28,6 +28,8 @@ interface IndustryGroup {
   defaultUnit: string;
 }
 
+const TARGET_IMAGE_SIZE = 510;
+
 const INDUSTRY_GROUPS: IndustryGroup[] = [
   { code: '01', name: 'Điện công nghiệp', prefix: 'EL', label: '01. Điện công nghiệp', defaultUnit: 'Cái' },
   { code: '02', name: 'Công cụ và thiết bị', prefix: 'TS', label: '02. Công cụ và thiết bị', defaultUnit: 'Bộ' },
@@ -40,6 +42,60 @@ const INDUSTRY_GROUPS: IndustryGroup[] = [
   { code: '09', name: 'Hoá chất công nghiệp và bôi trơn', prefix: 'IC', label: '09. Hoá chất công nghiệp và bôi trơn', defaultUnit: 'Chai' },
   { code: '10', name: 'Theo đơn đặt hàng', prefix: 'OP', label: '10. Theo đơn đặt hàng', defaultUnit: 'Đơn' },
 ];
+
+/**
+ * Chuẩn hoá bất kỳ ảnh nào về kích thước cố định 510x510px PNG,
+ * căn giữa trên nền trắng (giữ nguyên tỉ lệ gốc, không méo ảnh).
+ */
+async function resizeImageToSquarePng(file: File, targetSize = TARGET_IMAGE_SIZE): Promise<File> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error(`Không thể đọc file ảnh ${file.name}`));
+      image.src = objectUrl;
+    });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Trình duyệt không hỗ trợ xử lý ảnh (canvas)');
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, targetSize, targetSize);
+
+    const scale = Math.min(targetSize / img.width, targetSize / img.height);
+    const drawW = Math.round(img.width * scale);
+    const drawH = Math.round(img.height * scale);
+    const dx = Math.round((targetSize - drawW) / 2);
+    const dy = Math.round((targetSize - drawH) / 2);
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, dx, dy, drawW, drawH);
+
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('Không thể xuất ảnh PNG'))),
+        'image/png'
+      );
+    });
+
+    const baseName = (file.name || 'product')
+      .replace(/\.[^.]+$/, '')
+      .replace(/[^a-zA-Z0-9_-]/g, '-')
+      .slice(0, 40) || 'product';
+
+    return new File([blob], `${baseName}-${targetSize}x${targetSize}.png`, {
+      type: 'image/png',
+    });
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
 
 function detectGroup(p: Partial<Product>): IndustryGroup | undefined {
   const cat = (p.category || '').trim().toLowerCase();
@@ -66,7 +122,7 @@ function detectGroup(p: Partial<Product>): IndustryGroup | undefined {
 function isSkuValidForGroup(sku: string, prefix: string): boolean {
   const clean = sku.trim().toUpperCase();
   const p = prefix.toUpperCase();
-  if (p === 'OP') return clean.length > 0; // Nhóm 10: tự chọn tiền tố
+  if (p === 'OP') return clean.length > 0;
   return clean.startsWith(`${p}-`) || clean.startsWith(`JMT-${p}-`);
 }
 
@@ -114,7 +170,14 @@ export default function ProductsPage() {
   const [manualImageUrl, setManualImageUrl] = useState('');
   const [newlyUploadedUrls, setNewlyUploadedUrls] = useState<string[]>([]);
   const [uploadingImage, setUploadingImage] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
+  const [dragOverImage, setDragOverImage] = useState(false);
   const [importingExcel, setImportingExcel] = useState(false);
+
+  const imageCountRef = useRef(0);
+  const uploadingRef = useRef(false);
+  imageCountRef.current = formData.images.length;
+  uploadingRef.current = uploadingImage;
 
   const fetchProducts = async () => {
     setLoading(true);
@@ -162,6 +225,93 @@ export default function ProductsPage() {
     fetchSuppliers();
   }, []);
 
+  // Hàm dùng chung cho Ctrl+V, kéo thả và nút chọn file:
+  // tự chỉnh ảnh về 510x510px nền trắng rồi đẩy thẳng lên Cloudflare R2
+  const processAndUploadFiles = useCallback(async (rawFiles: File[]) => {
+    const imageFiles = rawFiles.filter((f) => f.type.startsWith('image/'));
+    if (imageFiles.length === 0) return;
+
+    if (uploadingRef.current) return;
+
+    const remainingSlots = 8 - imageCountRef.current;
+    if (remainingSlots <= 0) {
+      alert('Đã đạt tối đa 8 ảnh cho sản phẩm này!');
+      return;
+    }
+
+    const filesToUpload = imageFiles.slice(0, remainingSlots);
+    setUploadingImage(true);
+    setUploadStatus(`Đang chỉnh ${TARGET_IMAGE_SIZE}×${TARGET_IMAGE_SIZE}px & tải lên R2...`);
+
+    try {
+      const uploadedUrls: string[] = [];
+      for (const rawFile of filesToUpload) {
+        const resizedFile = await resizeImageToSquarePng(rawFile, TARGET_IMAGE_SIZE);
+        const form = new FormData();
+        form.append('file', resizedFile);
+
+        const res = await fetch('/api/upload', { method: 'POST', body: form });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.url) {
+          uploadedUrls.push(data.url);
+        } else {
+          alert(data.message || data.error || `Lỗi tải ảnh ${rawFile.name} lên R2`);
+        }
+      }
+
+      if (uploadedUrls.length > 0) {
+        setNewlyUploadedUrls((prev) => [...prev, ...uploadedUrls]);
+        setFormData((prev) => {
+          const nextImages = [...prev.images, ...uploadedUrls].slice(0, 8);
+          return {
+            ...prev,
+            images: nextImages,
+            image_url: nextImages[0] || '',
+          };
+        });
+        setUploadStatus(
+          `✓ Đã đẩy ${uploadedUrls.length} ảnh (${TARGET_IMAGE_SIZE}×${TARGET_IMAGE_SIZE}px) lên R2`
+        );
+      } else {
+        setUploadStatus(null);
+      }
+    } catch (err: any) {
+      console.error(err);
+      setUploadStatus(null);
+      alert(err?.message || 'Không thể kết nối API upload R2');
+    } finally {
+      setUploadingImage(false);
+    }
+  }, []);
+
+  // Bắt sự kiện Ctrl+V ở bất kỳ đâu khi đang mở modal Thêm/Sửa sản phẩm
+  useEffect(() => {
+    if (!isModalOpen) return;
+
+    const handleWindowPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+
+      const pastedImages: File[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) pastedImages.push(file);
+        }
+      }
+
+      // Chỉ chặn mặc định khi clipboard thực sự có ảnh (dán chữ vào SKU/Tên vẫn bình thường)
+      if (pastedImages.length > 0) {
+        e.preventDefault();
+        processAndUploadFiles(pastedImages);
+      }
+    };
+
+    window.addEventListener('paste', handleWindowPaste);
+    return () => window.removeEventListener('paste', handleWindowPaste);
+  }, [isModalOpen, processAndUploadFiles]);
+
   const groupCounts = useMemo(() => {
     const counts: Record<string, number> = {
       ALL: products.length,
@@ -205,6 +355,7 @@ export default function ProductsPage() {
     });
     setManualImageUrl('');
     setNewlyUploadedUrls([]);
+    setUploadStatus(null);
     setIsModalOpen(true);
   };
 
@@ -232,6 +383,7 @@ export default function ProductsPage() {
     });
     setManualImageUrl('');
     setNewlyUploadedUrls([]);
+    setUploadStatus(null);
     setIsModalOpen(true);
   };
 
@@ -261,52 +413,24 @@ export default function ProductsPage() {
       );
     }
     setNewlyUploadedUrls([]);
+    setUploadStatus(null);
     setIsModalOpen(false);
   };
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
-    if (files.length === 0) return;
-
-    const remainingSlots = 8 - formData.images.length;
-    if (remainingSlots <= 0) {
-      alert('Đã đạt tối đa 8 ảnh cho sản phẩm này!');
-      return;
+    if (files.length > 0) {
+      await processAndUploadFiles(files);
     }
+    e.target.value = '';
+  };
 
-    const filesToUpload = files.slice(0, remainingSlots);
-    setUploadingImage(true);
-
-    try {
-      const uploadedUrls: string[] = [];
-      for (const file of filesToUpload) {
-        const form = new FormData();
-        form.append('file', file);
-        const res = await fetch('/api/upload', { method: 'POST', body: form });
-        const data = await res.json();
-        if (res.ok && data.url) {
-          uploadedUrls.push(data.url);
-        } else {
-          alert(data.message || data.error || `Lỗi tải ảnh ${file.name} lên R2`);
-        }
-      }
-
-      if (uploadedUrls.length > 0) {
-        setNewlyUploadedUrls((prev) => [...prev, ...uploadedUrls]);
-        setFormData((prev) => {
-          const nextImages = [...prev.images, ...uploadedUrls].slice(0, 8);
-          return {
-            ...prev,
-            images: nextImages,
-            image_url: nextImages[0] || '',
-          };
-        });
-      }
-    } catch {
-      alert('Không thể kết nối API upload R2');
-    } finally {
-      setUploadingImage(false);
-      e.target.value = '';
+  const handleImageDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragOverImage(false);
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (files.length > 0) {
+      await processAndUploadFiles(files);
     }
   };
 
@@ -385,6 +509,7 @@ export default function ProductsPage() {
       });
       if (res.ok) {
         setNewlyUploadedUrls([]);
+        setUploadStatus(null);
         setIsModalOpen(false);
         setFormData(initialForm);
         fetchProducts();
@@ -1022,19 +1147,53 @@ export default function ProductsPage() {
                 <input type="number" value={formData.stock_quantity} onChange={(e) => setFormData({ ...formData, stock_quantity: Number(e.target.value) })} style={{ width: '100%', padding: '8px 10px', border: '1px solid #cbd5e1', borderRadius: '6px' }} />
               </div>
 
-              {/* KHU VỰC QUẢN LÝ ẢNH & LINK R2 (TỐI ĐA 8 ẢNH) */}
+              {/* KHU VỰC COPY-PASTE (CTRL+V) & QUẢN LÝ ẢNH R2 (TỰ CHỈNH 510×510px) */}
               <div style={{ gridColumn: 'span 2', backgroundColor: '#f8fafc', padding: '14px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
                   <label style={{ fontSize: '13px', fontWeight: 700, color: '#0f172a' }}>
-                    Hình ảnh sản phẩm trên Cloudflare R2 ({formData.images.length}/8 ảnh)
+                    Hình ảnh sản phẩm trên Cloudflare R2 ({formData.images.length}/8 ảnh — tự chuẩn hoá {TARGET_IMAGE_SIZE}×{TARGET_IMAGE_SIZE}px)
                   </label>
                   {formData.images.length < 8 && (
-                    <label style={{ backgroundColor: '#0d56a6', color: '#fff', padding: '5px 12px', borderRadius: '6px', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}>
-                      {uploadingImage ? '⏳ Đang tải lên R2...' : '+ Tải ảnh lên R2'}
+                    <label style={{ backgroundColor: '#0d56a6', color: '#fff', padding: '5px 12px', borderRadius: '6px', fontSize: '12px', fontWeight: 600, cursor: uploadingImage ? 'not-allowed' : 'pointer', opacity: uploadingImage ? 0.7 : 1 }}>
+                      {uploadingImage ? '⏳ Đang xử lý & tải lên...' : '+ Tải ảnh lên R2'}
                       <input type="file" accept="image/*" multiple onChange={handleImageUpload} style={{ display: 'none' }} disabled={uploadingImage} />
                     </label>
                   )}
                 </div>
+
+                {/* VÙNG DÁN CTRL+V / KÉO THẢ */}
+                {formData.images.length < 8 && (
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragOverImage(true);
+                    }}
+                    onDragLeave={() => setDragOverImage(false)}
+                    onDrop={handleImageDrop}
+                    style={{
+                      padding: '14px',
+                      marginBottom: '12px',
+                      borderRadius: '8px',
+                      border: dragOverImage ? '2px dashed #0d56a6' : '2px dashed #93c5fd',
+                      backgroundColor: dragOverImage ? '#dbeafe' : '#eff6ff',
+                      textAlign: 'center',
+                      color: '#1e3a8a',
+                      fontSize: '13px',
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, marginBottom: '2px' }}>
+                      📋 Nhấn <kbd style={{ background: '#ffffff', border: '1px solid #93c5fd', padding: '1px 6px', borderRadius: '4px', fontSize: '12px' }}>Ctrl + V</kbd> để dán ảnh sản phẩm (hoặc kéo thả vào đây)
+                    </div>
+                    <div style={{ fontSize: '12px', color: '#475569' }}>
+                      Ảnh tự động căn giữa nền trắng <strong>{TARGET_IMAGE_SIZE}×{TARGET_IMAGE_SIZE}px</strong> và đẩy thẳng lên Cloudflare R2
+                    </div>
+                    {uploadStatus && (
+                      <div style={{ marginTop: '6px', fontSize: '12px', fontWeight: 700, color: uploadingImage ? '#0d56a6' : '#15803d' }}>
+                        {uploadStatus}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {formData.images.length < 8 && (
                   <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
@@ -1056,8 +1215,8 @@ export default function ProductsPage() {
                 )}
 
                 {formData.images.length === 0 ? (
-                  <div style={{ fontSize: '12px', color: '#94a3b8', textAlign: 'center', padding: '12px 0' }}>
-                    Chưa có ảnh nào. Hãy tải ảnh lên R2 hoặc dán link ảnh (tối đa 8 ảnh).
+                  <div style={{ fontSize: '12px', color: '#94a3b8', textAlign: 'center', padding: '8px 0' }}>
+                    Chưa có ảnh nào. Hãy nhấn Ctrl+V, kéo thả hoặc tải ảnh lên R2 (tối đa 8 ảnh).
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -1077,7 +1236,7 @@ export default function ProductsPage() {
                         <img
                           src={url}
                           alt={`Ảnh ${idx + 1}`}
-                          style={{ width: '44px', height: '44px', objectFit: 'contain', backgroundColor: '#ffffff', borderRadius: '4px', border: '1px solid #e2e8f0', flexShrink: 0 }}
+                          style={{ width: '48px', height: '48px', objectFit: 'contain', backgroundColor: '#ffffff', borderRadius: '4px', border: '1px solid #e2e8f0', flexShrink: 0 }}
                         />
 
                         <div style={{ flex: 1, minWidth: 0 }}>
@@ -1134,7 +1293,7 @@ export default function ProductsPage() {
                 <button type="button" onClick={handleCloseModal} style={{ padding: '9px 16px', borderRadius: '6px', border: '1px solid #cbd5e1', backgroundColor: '#ffffff', cursor: 'pointer' }}>
                   Huỷ
                 </button>
-                <button type="submit" style={{ padding: '9px 20px', borderRadius: '6px', border: 'none', backgroundColor: '#0d56a6', color: '#ffffff', fontWeight: 600, cursor: 'pointer' }}>
+                <button type="submit" disabled={uploadingImage} style={{ padding: '9px 20px', borderRadius: '6px', border: 'none', backgroundColor: '#0d56a6', color: '#ffffff', fontWeight: 600, cursor: uploadingImage ? 'not-allowed' : 'pointer', opacity: uploadingImage ? 0.7 : 1 }}>
                   Lưu Sản Phẩm
                 </button>
               </div>
